@@ -1,0 +1,80 @@
+//! Structured error types for `fsnotify`.
+
+/// Categorizes failures returned by path validation, scanning, and `Watcher` operations.
+pub enum WatchErrorKind {
+	InvalidPath
+	NotFound
+	SymlinkBlocked
+	LimitExceeded
+	Closed
+	Io
+}
+
+def WatchErrorKind: Eq, ToString {
+	/// Returns `true` if both error kinds are identical.
+	pub fun Eq(self, other: WatchErrorKind) -> Bool {
+		match self {
+			.InvalidPath => match other {
+				.InvalidPath => true
+				_ => false
+			}
+			.NotFound => match other {
+				.NotFound => true
+				_ => false
+			}
+			.SymlinkBlocked => match other {
+				.SymlinkBlocked => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.Closed => match other {
+				.Closed => true
+				_ => false
+			}
+			.Io => match other {
+				.Io => true
+				_ => false
+			}
+		}
+	}
+
+	/// Returns the stable variant name for diagnostics.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidPath => "InvalidPath"
+			.NotFound => "NotFound"
+			.SymlinkBlocked => "SymlinkBlocked"
+			.LimitExceeded => "LimitExceeded"
+			.Closed => "Closed"
+			.Io => "Io"
+		}
+	}
+}
+
+/// Structured error value returned by `fsnotify` APIs.
+pub struct WatchError {
+	pub kind: WatchErrorKind
+	pub message: String
+}
+
+def WatchError {
+	/// Constructs a new `WatchError` with the given kind and message.
+	pub fun New(kind: WatchErrorKind, message: String) -> WatchError {
+		WatchError{ kind: kind; message: message }
+	}
+}
+
+def WatchError: Eq, ToString {
+	/// Returns `true` if both errors have the same kind and message.
+	pub fun Eq(self, other: WatchError) -> Bool {
+		self.kind == other.kind && self.message == other.message
+	}
+
+	/// Formats the error as `"<Kind>: <message>"`.
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}

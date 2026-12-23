@@ -1,0 +1,129 @@
+# fsnotify
+
+Zero-dependency, pure-[Lin](https://github.com/linlang-dev/lin) cross-platform polling file watcher with streaming FNV-1a 64-bit content hashing, symlink protection, path-traversal defense, and a pure Sans-IO snapshot differ.
+
+## Features
+
+- **100% `[pure]` & zero external dependencies**: no `std.ffi`, `@Extern`, `@Link`, `unsafe`, or external shell commands; consistent behavior across Linux, macOS, and Windows.
+- **Content-accurate change detection**: because `std.fs.Metadata` in Lin 0.20.2 does not expose `mtime`, regular files up to `WatchLimits.maxHashFileBytes` are fingerprinted with a streaming FNV-1a 64-bit `contentHash` (same-size edits are detected accurately). Larger files fall back to `size`-only comparison (`contentHash == 0`) to prevent OOM.
+- **Sans-IO core**: `DiffSnapshots`, `ValidatePathString`, `ValidateEntryName`, `IgnoreFilter`, `CoalesceEvent`, and `Fnv1a64*` have zero filesystem, clock, or thread dependencies and compile cleanly on all targets (including `wasm32` and `js`).
+- **Defense in depth**: `fs.Lstat` blocks symlink roots by default (`followSymlinks: false`) and skips inner symlinks without following cycles; rejects empty paths, NUL bytes, ASCII control characters, and `..` traversal segments; strictly enforces `maxWatches`, `maxTrackedFiles`, `maxDepth`, `maxEventsQueue`, and `maxHashFileBytes`.
+- **Thread-safe `Watcher`**: boxed `^WatcherState` guarded by a sibling `Channel[Bool](1)` lock; filesystem IO runs outside the lock; `Start()` delivers events over a bounded `Channel[WatchEvent]` with optional `debounceMs` coalescing and `<500ms` shutdown on `Close()`.
+
+## Requirements
+
+- Lin `>= 0.20.0` (tested on `0.20.2`)
+
+## Quick Start
+
+Add to `lin.toml`:
+
+```toml
+[dependencies]
+fsnotify = { pkg = "lin-community/fsnotify", version = ">=0.1.0" }
+```
+
+Deterministic polling with `PollOnce`:
+
+```lin
+import fsnotify
+
+pub fun WatchExample(root: String) -> Unit ! fsnotify.WatchError {
+	let opts = fsnotify.WatchOptions{
+		recursive: true
+		pollIntervalMs: 100
+		debounceMs: 50
+		followSymlinks: false
+		ignoreNames: [".git", ".lin", "node_modules"]
+		limits: fsnotify.WatchLimits.Default()
+	}
+	let w = try fsnotify.Watcher.New(opts)
+	defer w.Close()
+
+	try w.Add(root)
+	let events = try w.PollOnce()
+	for ev in events {
+		Println(ev.ToString())
+	}
+	.Ok(.())
+}
+```
+
+Background watching with `Start`:
+
+```lin
+import fsnotify
+
+pub fun WatchBackground(root: String) -> Unit ! fsnotify.WatchError {
+	let w = try fsnotify.Watcher.New(fsnotify.WatchOptions.Default())
+	defer w.Close()
+
+	try w.Add(root)
+	let ch = try w.Start()
+	match ch.RecvTimeoutMs(1000) {
+		.Ok(ev) => Println(ev.ToString())
+		.Empty => {}
+		.Closed => {}
+	}
+	.Ok(.())
+}
+```
+
+## Public API Overview
+
+| Symbol | Purpose |
+| --- | --- |
+| `WatchErrorKind` | `InvalidPath`, `NotFound`, `SymlinkBlocked`, `LimitExceeded`, `Closed`, `Io` |
+| `WatchError` | `{ kind: WatchErrorKind; message: String }` |
+| `EventKind` | `Create`, `Modify`, `Remove`, `Rename` |
+| `WatchEvent` | `{ path: String; kind: EventKind; isDir: Bool; size: I64; contentHash: U64 }` |
+| `WatchLimits` | `maxWatches` (128), `maxTrackedFiles` (50000), `maxDepth` (32), `maxEventsQueue` (4096), `maxHashFileBytes` (16777216) |
+| `WatchOptions` | `recursive`, `pollIntervalMs`, `debounceMs`, `followSymlinks`, `ignoreNames`, `limits` |
+| `FileSnapshot` | `{ path: String; isDir: Bool; size: I64; contentHash: U64 }` |
+| `DiffSnapshots(prev, next)` | Pure Sans-IO diff returning sorted `List[WatchEvent]` (zero allocs/sorting on identical snapshots) |
+| `Watcher` | `New(opts)`, `Add(root)`, `Remove(root)`, `PollOnce()`, `Start()`, `Close()` |
+| `IgnoreFilter` | `New(ignoreNames)` (linear scan for `<= 8` names, `Set[String]` for larger lists), `IsIgnored(name)` |
+| `Fnv1a64Init` / `Fnv1a64Update` / `Fnv1a64Bytes` | Streaming `@NoGC` FNV-1a 64-bit hash helpers |
+| `ValidatePathString` / `ValidateEntryName` / `NormalizeWatchPath` | Strict path and traversal validation |
+| `CoalesceEvent(prev, next)` | Debounce window event coalescing |
+
+## Security & Limits
+
+- **Symlinks**: Uses `fs.Lstat`. With `followSymlinks: false` (default), symlink roots fail with `.SymlinkBlocked` and inner symlinks are skipped without recursing or hashing targets. When `followSymlinks: true`, visited targets are tracked to block symlink cycles with `.SymlinkBlocked`.
+- **Path validation**: Rejects empty paths, NUL (`\0`), ASCII control characters (`< 0x20` or `0x7F`), and `..` path traversal segments before lexical normalization.
+- **Hard budgets**: `maxWatches`, `maxTrackedFiles`, `maxDepth`, `maxEventsQueue`, and `maxHashFileBytes` are enforced before unbounded growth. Files growing past `maxHashFileBytes` mid-read stop hashing early and fall back to `contentHash = 0`.
+- **Channel backpressure**: Background delivery uses non-blocking `TrySend` into a bounded `Channel[WatchEvent]` sized to `maxEventsQueue`, so a slow consumer never deadlocks `Close()`.
+
+## Known Limitations
+
+- **Polling backend (no OS kernel push yet)**: Because this package is 100% pure Lin without FFI, detection uses periodic directory scanning and streaming FNV-1a 64-bit hashing rather than `inotify` / `kqueue` / `ReadDirectoryChangesW`.
+- **`EventKind.Rename`**: Without OS inode numbers or kernel cookies, snapshot diffs cannot unambiguously distinguish delete+create of identical content from a rename; `DiffSnapshots` therefore emits `.Remove` and `.Create`. `EventKind.Rename` is kept in the enum for forward compatibility with future native backends.
+- **Files larger than `maxHashFileBytes`**: Same-size content edits to files exceeding `maxHashFileBytes` (default 16 MiB) are not detected; size changes still trigger `.Modify`.
+- **Ignored directory matching**: `ignoreNames` matches exact entry basenames only (not globs or `.gitignore` syntax).
+
+## Performance Baselines
+
+Measured with `lin bench . --samples 5 --time 200ms` (`Lin 0.20.2`, `aarch64-macos`):
+
+| Benchmark | Median | Mean | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchDiffSnapshots1k` | `3.1 ms` | `3.6 ms` | `71.1 KB` | `28` |
+| `BenchDiffSnapshots10kNoChange` | `32.5 ms` | `40.2 ms` | `1.0 MB` | `29` |
+| `BenchIgnoreFilter1k` | `222.9 us` | `219.3 us` | `0 B` | `0` |
+| `BenchPollSmallDir` | `839.2 us` | `846.3 us` | `5.1 KB` | `73` |
+
+`DiffSnapshots` scales linearly (~10.5x from 1k to 10k entries, dominated by `Map.Keys()` snapshot enumeration in Lin 0.20.2), `IgnoreFilter` performs zero heap allocations per lookup pass, and `HashFileFnv1a64` sizes its read buffer to `min(knownSize + 1, 64 KiB)` to keep small-file polling compact (`5.1 KB/op` across 8 files).
+
+## Verification
+
+```bash
+lin fmt --check .
+lin check --deny-warnings .
+lin test --no-cache -v .
+lin test --no-cache --race -v .
+lin bench . --samples 5 --time 200ms
+```
+
+## License
+
+Apache-2.0

@@ -1,0 +1,386 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestFnv1a64Vectors(t: ^testing.Test) {
+	// Official FNV-1a 64-bit test vectors (IETF draft-eastlake-fnv)
+	let empty: List[U8] = []
+	t.Equal(Fnv1a64Bytes(empty.AsSlice()), 0xcbf29ce484222325u64)
+
+	let sA = "a"
+	t.Equal(Fnv1a64Bytes(sA.Bytes()), 0xaf63dc4c8601ec8cu64)
+
+	let sFoobar = "foobar"
+	t.Equal(Fnv1a64Bytes(sFoobar.Bytes()), 0x85944171f73967e8u64)
+
+	// Streaming equivalence
+	let p1 = "foo"
+	let p2 = "bar"
+	var h = Fnv1a64Init()
+	h = Fnv1a64Update(h, p1.Bytes())
+	h = Fnv1a64Update(h, p2.Bytes())
+	t.Equal(h, 0x85944171f73967e8u64)
+}
+
+@Test
+fun TestValidatePathAndTraversal(t: ^testing.Test) {
+	// Valid paths
+	match ValidatePathString("/var/data/app") {
+		.Ok(_) => {}
+		.Err(e) => t.Error("unexpected error: " + e.ToString())
+	}
+	match ValidatePathString("relative/dir") {
+		.Ok(_) => {}
+		.Err(e) => t.Error("unexpected error: " + e.ToString())
+	}
+	match ValidatePathString("file..name.txt") {
+		.Ok(_) => {}
+		.Err(e) => t.Error("double-dot inside filename should be allowed: " + e.ToString())
+	}
+	match NormalizeWatchPath("dir//sub/./file.txt") {
+		.Ok(clean) => t.Equal(clean, "dir/sub/file.txt")
+		.Err(e) => t.Error("unexpected error: " + e.ToString())
+	}
+
+	// Rejected paths: empty, traversal, NUL, control chars
+	let badCases: List[String] = ["", "..", "../secret", "dir/../secret", "dir/..", "dir/sub\0bad", "dir/sub\nbad", "dir/\x01ctrl", "dir/\x7Fdel"]
+	var i: I64 = 0
+	for i < badCases.Len() {
+		match ValidatePathString(badCases[i]) {
+			.Ok(_) => t.Error("expected InvalidPath for case index " + i.ToString())
+			.Err(e) => t.Equal(e.kind, .InvalidPath)
+		}
+		i += 1
+	}
+
+	// Entry name validation
+	match ValidateEntryName("ok_file-1.txt") {
+		.Ok(_) => {}
+		.Err(e) => t.Error("unexpected error: " + e.ToString())
+	}
+	let badEntries: List[String] = ["", "a/b", "a\0b", "a\nb"]
+	var ei: I64 = 0
+	for ei < badEntries.Len() {
+		match ValidateEntryName(badEntries[ei]) {
+			.Ok(_) => t.Error("expected InvalidPath for entry index " + ei.ToString())
+			.Err(e) => t.Equal(e.kind, .InvalidPath)
+		}
+		ei += 1
+	}
+}
+
+@Test
+fun TestIsPathUnderRoot(t: ^testing.Test) {
+	t.Assert(IsPathUnderRoot("/tmp/watch", "/tmp/watch"))
+	t.Assert(IsPathUnderRoot("/tmp/watch", "/tmp/watch/a.txt"))
+	t.Assert(IsPathUnderRoot("/tmp/watch", "/tmp/watch/sub/b.txt"))
+	t.Assert(IsPathUnderRoot("/tmp/watch/", "/tmp/watch/a.txt"))
+	t.Assert(!IsPathUnderRoot("/tmp/watch", "/tmp/watcher/a.txt"))
+	t.Assert(!IsPathUnderRoot("/tmp/watch", "/tmp/wat"))
+}
+
+@Test
+fun TestIgnoreFilterSmallAndLarge(t: ^testing.Test) {
+	let small = IgnoreFilter.New([".git", ".lin", "node_modules"])
+	t.Assert(small.IsIgnored(".git"))
+	t.Assert(small.IsIgnored(".lin"))
+	t.Assert(small.IsIgnored("node_modules"))
+	t.Assert(!small.IsIgnored(".gitignore"))
+	t.Assert(!small.IsIgnored("src"))
+	t.Assert(ShouldIgnoreName("node_modules", [".git", ".lin", "node_modules"]))
+	t.Assert(!ShouldIgnoreName("main.lin", [".git", ".lin", "node_modules"]))
+
+	// Large list (>8) exercises Set[String] fast path
+	let many: List[String] = [".git", ".lin", "node_modules", "target", "dist", "build", ".venv", "__pycache__", ".cache", "tmp"]
+	let large = IgnoreFilter.New(many)
+	t.Assert(large.useSet)
+	t.Assert(large.IsIgnored(".cache"))
+	t.Assert(large.IsIgnored("tmp"))
+	t.Assert(!large.IsIgnored("src"))
+	t.Assert(!large.IsIgnored("cached"))
+}
+
+@Test
+fun TestCoalesceEvent(t: ^testing.Test) {
+	t.Assert(CoalesceEvent(.Create, .Modify) == .Some(.Create))
+	t.Assert(CoalesceEvent(.Create, .Remove) == .None)
+	t.Assert(CoalesceEvent(.Remove, .Create) == .Some(.Modify))
+	t.Assert(CoalesceEvent(.Modify, .Remove) == .Some(.Remove))
+	t.Assert(CoalesceEvent(.Modify, .Modify) == .Some(.Modify))
+}
+
+@Test
+fun TestValidateOptionsAndLimits(t: ^testing.Test) {
+	match ValidateOptions(WatchOptions.Default()) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("default options must be valid: " + e.ToString())
+	}
+	match ValidateLimits(WatchLimits{ maxWatches: 0 }) {
+		.Ok(_) => t.Error("expected LimitExceeded")
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+	}
+	match ValidateLimits(WatchLimits{ maxTrackedFiles: 0 }) {
+		.Ok(_) => t.Error("expected LimitExceeded")
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+	}
+	match ValidateLimits(WatchLimits{ maxDepth: -1 }) {
+		.Ok(_) => t.Error("expected LimitExceeded")
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+	}
+	match ValidateLimits(WatchLimits{ maxEventsQueue: 0 }) {
+		.Ok(_) => t.Error("expected LimitExceeded")
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+	}
+	match ValidateLimits(WatchLimits{ maxHashFileBytes: -1 }) {
+		.Ok(_) => t.Error("expected LimitExceeded")
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+	}
+	match ValidateOptions(WatchOptions{ pollIntervalMs: -1 }) {
+		.Ok(_) => t.Error("expected InvalidPath")
+		.Err(e) => t.Equal(e.kind, .InvalidPath)
+	}
+	match ValidateOptions(WatchOptions{ debounceMs: -1 }) {
+		.Ok(_) => t.Error("expected InvalidPath")
+		.Err(e) => t.Equal(e.kind, .InvalidPath)
+	}
+}
+
+@Test
+fun TestDiffSnapshotsDeterministicAndExact(t: ^testing.Test) {
+	let prev = Map[String, FileSnapshot].New()
+	prev.Set("/r/keep.txt", FileSnapshot{
+		path: "/r/keep.txt"
+		isDir: false
+		size: 10
+		contentHash: 1u64
+	})
+	prev.Set("/r/mod-hash.txt", FileSnapshot{
+		path: "/r/mod-hash.txt"
+		isDir: false
+		size: 10
+		contentHash: 2u64
+	})
+	prev.Set("/r/mod-size.txt", FileSnapshot{
+		path: "/r/mod-size.txt"
+		isDir: false
+		size: 10
+		contentHash: 0u64
+	})
+	prev.Set("/r/removed.txt", FileSnapshot{
+		path: "/r/removed.txt"
+		isDir: false
+		size: 5
+		contentHash: 3u64
+	})
+	prev.Set("/r/kind-flip", FileSnapshot{
+		path: "/r/kind-flip"
+		isDir: false
+		size: 4
+		contentHash: 4u64
+	})
+
+	// No-change returns empty slice
+	let sameEvents = DiffSnapshots(prev, prev)
+	t.Equal(sameEvents.Len(), 0)
+
+	let next = Map[String, FileSnapshot].New()
+	next.Set("/r/keep.txt", FileSnapshot{
+		path: "/r/keep.txt"
+		isDir: false
+		size: 10
+		contentHash: 1u64
+	})
+	next.Set("/r/mod-hash.txt", FileSnapshot{
+		path: "/r/mod-hash.txt"
+		isDir: false
+		size: 10
+		contentHash: 99u64
+	})
+	next.Set("/r/mod-size.txt", FileSnapshot{
+		path: "/r/mod-size.txt"
+		isDir: false
+		size: 20
+		contentHash: 0u64
+	})
+	next.Set("/r/created.txt", FileSnapshot{
+		path: "/r/created.txt"
+		isDir: false
+		size: 7
+		contentHash: 77u64
+	})
+	next.Set("/r/kind-flip", FileSnapshot{
+		path: "/r/kind-flip"
+		isDir: true
+		size: 0
+		contentHash: 0u64
+	})
+
+	let evs = DiffSnapshots(prev, next)
+	t.Equal(evs.Len(), 5)
+	// Sorted by path: created, kind-flip, mod-hash, mod-size, removed
+	t.Equal(evs[0].path, "/r/created.txt")
+	t.Equal(evs[0].kind, .Create)
+	t.Equal(evs[0].size, 7)
+	t.Equal(evs[0].contentHash, 77u64)
+
+	t.Equal(evs[1].path, "/r/kind-flip")
+	t.Equal(evs[1].kind, .Modify)
+	t.Assert(evs[1].isDir)
+
+	t.Equal(evs[2].path, "/r/mod-hash.txt")
+	t.Equal(evs[2].kind, .Modify)
+	t.Equal(evs[2].contentHash, 99u64)
+
+	t.Equal(evs[3].path, "/r/mod-size.txt")
+	t.Equal(evs[3].kind, .Modify)
+	t.Equal(evs[3].size, 20)
+
+	t.Equal(evs[4].path, "/r/removed.txt")
+	t.Equal(evs[4].kind, .Remove)
+	t.Equal(evs[4].size, 5)
+}
+
+fun NaiveDiffCount(prev: Map[String, FileSnapshot], next: Map[String, FileSnapshot]) -> struct(I64, I64, I64) {
+	var created: I64 = 0
+	var modified: I64 = 0
+	var removed: I64 = 0
+	let pk = prev.Keys()
+	var i: I64 = 0
+	for i < pk.Len() {
+		let k = pk[i]
+		i += 1
+		let o = prev.Get(k)
+		let n = next.Get(k)
+		match n {
+			.None => {
+				removed += 1
+			}
+			.Some(nv) => match o {
+				.Some(ov) => {
+					if ov.isDir != nv.isDir || ov.size != nv.size || ov.contentHash != nv.contentHash {
+						modified += 1
+					}
+				}
+				.None => {}
+			}
+		}
+	}
+	let nk = next.Keys()
+	var j: I64 = 0
+	for j < nk.Len() {
+		if !prev.Has(nk[j]) {
+			created += 1
+		}
+		j += 1
+	}
+	.(created, modified, removed)
+}
+
+@Test
+fun TestDiffSnapshotsDifferentialAndStress10k(t: ^testing.Test) {
+	// Differential check with deterministic LCG across 200 pseudo-random snapshots
+	var seed: U64 = 0x123456789abcdef0u64
+	var round: I64 = 0
+	for round < 200 {
+		let prev = Map[String, FileSnapshot].New()
+		let next = Map[String, FileSnapshot].New()
+		var i: I64 = 0
+		for i < 20 {
+			seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+			let p = "/d/f" + i.ToString()
+			let inPrev = seed & 1u64 != 0u64
+			let inNext = seed & 2u64 != 0u64
+			let modFlag = seed & 4u64 != 0u64
+			if inPrev {
+				prev.Set(p, FileSnapshot{
+					path: p
+					isDir: false
+					size: i
+					contentHash: i as U64
+				})
+			}
+			if inNext {
+				let h = if modFlag { (i + 1000) as U64 } else { i as U64 }
+				next.Set(p, FileSnapshot{
+					path: p
+					isDir: false
+					size: i
+					contentHash: h
+				})
+			}
+			i += 1
+		}
+		let expected = NaiveDiffCount(prev, next)
+		let evs = DiffSnapshots(prev, next)
+		var c: I64 = 0
+		var m: I64 = 0
+		var r: I64 = 0
+		var ei: I64 = 0
+		for ei < evs.Len() {
+			match evs[ei].kind {
+				.Create => {
+					c += 1
+				}
+				.Modify => {
+					m += 1
+				}
+				.Remove => {
+					r += 1
+				}
+				.Rename => {}
+			}
+			ei += 1
+		}
+		t.Equal(c, expected.0)
+		t.Equal(m, expected.1)
+		t.Equal(r, expected.2)
+		round += 1
+	}
+
+	// Stress: 10,000-entry snapshot diff
+	let bigPrev = Map[String, FileSnapshot].WithCapacity(10000)
+	let bigNext = Map[String, FileSnapshot].WithCapacity(10000)
+	var k: I64 = 0
+	for k < 10000 {
+		let p = "/big/file-" + k.ToString() + ".txt"
+		bigPrev.Set(p, FileSnapshot{
+			path: p
+			isDir: false
+			size: 128
+			contentHash: k as U64
+		})
+		if k % 100 == 0 {
+			// Removed 100 entries
+		} else if k % 100 == 1 {
+			bigNext.Set(p, FileSnapshot{
+				path: p
+				isDir: false
+				size: 128
+				contentHash: (k + 99999) as U64
+			})
+		} else {
+			bigNext.Set(p, FileSnapshot{
+				path: p
+				isDir: false
+				size: 128
+				contentHash: k as U64
+			})
+		}
+		k += 1
+	}
+	var addIdx: I64 = 0
+	for addIdx < 50 {
+		let p = "/big/new-" + addIdx.ToString() + ".txt"
+		bigNext.Set(p, FileSnapshot{
+			path: p
+			isDir: false
+			size: 64
+			contentHash: addIdx as U64
+		})
+		addIdx += 1
+	}
+	t.Equal(DiffSnapshots(bigPrev, bigPrev).Len(), 0)
+	let bigDiff = DiffSnapshots(bigPrev, bigNext)
+	t.Equal(bigDiff.Len(), 250)
+}

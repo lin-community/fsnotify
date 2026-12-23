@@ -1,0 +1,343 @@
+//! Pure Sans-IO core for `fsnotify`: path validation, ignore filtering, FNV-1a hashing,
+//! snapshot diffing, and event coalescing. Works on all targets including `wasm32` and `js`.
+
+import std.path
+
+/// FNV-1a 64-bit offset basis (`0xcbf29ce484222325`).
+pub const FNV1A_64_OFFSET: U64 = 14695981039346656037u64
+
+/// FNV-1a 64-bit prime (`0x100000001b3`).
+pub const FNV1A_64_PRIME: U64 = 1099511628211u64
+
+const IS_WINDOWS_PATH: Bool = BuildTarget.OS == .Windows
+
+/// Returns the initial FNV-1a 64-bit hash state.
+@NoGC
+pub fun Fnv1a64Init() -> U64 {
+	FNV1A_64_OFFSET
+}
+
+/// Updates a running FNV-1a 64-bit hash with `data`.
+@NoGC
+pub fun Fnv1a64Update(hash: U64, data: Slice[U8]) -> U64 {
+	var h = hash
+	let n = data.Len()
+	var i: I64 = 0
+	for i < n {
+		h ^= data[i] as U64
+		h = h * FNV1A_64_PRIME
+		i += 1
+	}
+	h
+}
+
+/// Computes the FNV-1a 64-bit hash of `data` in a single pass.
+@NoGC
+pub fun Fnv1a64Bytes(data: Slice[U8]) -> U64 {
+	Fnv1a64Update(FNV1A_64_OFFSET, data)
+}
+
+fun IsPathSepByte(b: U8) -> Bool {
+	if IS_WINDOWS_PATH {
+		b == b'/' || b == b'\\'
+	} else {
+		b == b'/'
+	}
+}
+
+/// Rejects empty paths, NUL bytes, ASCII control characters, and `..` traversal segments.
+pub fun ValidatePathString(raw: String) -> Unit ! WatchError {
+	let n = raw.Len()
+	if n == 0 {
+		return .Err(WatchError.New(.InvalidPath, "watch path must not be empty"))
+	}
+	var segStart: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		let atEnd = i == n
+		if !atEnd {
+			let b = raw.ByteAt(i)
+			if b == 0u8 {
+				return .Err(WatchError.New(.InvalidPath, "watch path contains NUL byte"))
+			}
+			if b < 0x20u8 || b == 0x7Fu8 {
+				return .Err(WatchError.New(.InvalidPath, "watch path contains control character"))
+			}
+		}
+		let isSep = if atEnd { false } else { IsPathSepByte(raw.ByteAt(i)) }
+		if atEnd || isSep {
+			let segLen = i - segStart
+			if segLen == 2 && raw.ByteAt(segStart) == b'.' && raw.ByteAt(segStart + 1) == b'.' {
+				return .Err(WatchError.New(.InvalidPath, "watch path must not contain '..' traversal segment"))
+			}
+			segStart = i + 1
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates an individual directory entry name against NUL, control bytes, and separators.
+pub fun ValidateEntryName(name: String) -> Unit ! WatchError {
+	let n = name.Len()
+	if n == 0 {
+		return .Err(WatchError.New(.InvalidPath, "entry name must not be empty"))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = name.ByteAt(i)
+		if b == 0u8 || b < 0x20u8 || b == 0x7Fu8 {
+			return .Err(WatchError.New(.InvalidPath, "entry name contains control or NUL byte"))
+		}
+		if IsPathSepByte(b) {
+			return .Err(WatchError.New(.InvalidPath, "entry name contains path separator"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates and lexically cleans a watch path via `std.path.Path.Clean`.
+pub fun NormalizeWatchPath(raw: String) -> String ! WatchError {
+	try ValidatePathString(raw)
+	.Ok(path.Path.New(raw).Clean().AsString())
+}
+
+/// Returns `true` if `candidate` equals `root` or lies strictly beneath `root`.
+pub fun IsPathUnderRoot(root: String, candidate: String) -> Bool {
+	if candidate == root { return true }
+	let rLen = root.Len()
+	if rLen == 0 || candidate.Len() <= rLen { return false }
+	if !candidate.StartsWith(root) { return false }
+	if root.ByteAt(rLen - 1) == b'/' { return true }
+	candidate.ByteAt(rLen) == b'/'
+}
+
+/// Precompiled basename ignore matcher using linear scan for tiny lists and `Set[String]` for larger lists.
+pub struct IgnoreFilter {
+	small: List[String]
+	large: Set[String]
+	useSet: Bool
+}
+
+def IgnoreFilter {
+	/// Builds an `IgnoreFilter` copying `ignoreNames`.
+	pub fun New(ignoreNames: List[String]) -> IgnoreFilter {
+		let n = ignoreNames.Len()
+		if n <= 8 {
+			let smallCopy = List[String].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				smallCopy.Push(ignoreNames[i])
+				i += 1
+			}
+			return IgnoreFilter{ small: smallCopy; large: Set[String].New(); useSet: false }
+		}
+		let set = Set[String].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			set.Add(ignoreNames[i])
+			i += 1
+		}
+		IgnoreFilter{ small: List[String].New(); large: set; useSet: true }
+	}
+
+	/// Returns `true` if an entry basename matches an ignored name exactly.
+	pub fun IsIgnored(self, name: String) -> Bool {
+		if self.useSet { return self.large.Has(name) }
+		let n = self.small.Len()
+		var i: I64 = 0
+		for i < n {
+			if self.small[i] == name { return true }
+			i += 1
+		}
+		false
+	}
+}
+
+/// Returns `true` if `name` matches any entry in `ignoreNames`.
+pub fun ShouldIgnoreName(name: String, ignoreNames: List[String]) -> Bool {
+	let n = ignoreNames.Len()
+	var i: I64 = 0
+	for i < n {
+		if ignoreNames[i] == name { return true }
+		i += 1
+	}
+	false
+}
+
+/// Coalesces two consecutive events for the same path inside a debounce window.
+/// Returns `.None` when a transient `Create` followed by `Remove` cancels out.
+pub fun CoalesceEvent(prev: EventKind, next: EventKind) -> ?EventKind {
+	match prev {
+		.Create => match next {
+			.Create => .Some(.Create)
+			.Modify => .Some(.Create)
+			.Remove => .None
+			.Rename => .Some(.Rename)
+		}
+		.Modify => match next {
+			.Create => .Some(.Modify)
+			.Modify => .Some(.Modify)
+			.Remove => .Some(.Remove)
+			.Rename => .Some(.Rename)
+		}
+		.Remove => match next {
+			.Create => .Some(.Modify)
+			.Modify => .Some(.Modify)
+			.Remove => .Some(.Remove)
+			.Rename => .Some(.Rename)
+		}
+		.Rename => .Some(next)
+	}
+}
+
+fun ComparePathBytes(a: String, b: String) -> Ordering {
+	let aLen = a.Len()
+	let bLen = b.Len()
+	let minLen = if aLen < bLen { aLen } else { bLen }
+	var i: I64 = 0
+	for i < minLen {
+		let ba = a.ByteAt(i)
+		let bb = b.ByteAt(i)
+		if ba < bb { return .Less }
+		if ba > bb { return .Greater }
+		i += 1
+	}
+	if aLen < bLen { return .Less }
+	if aLen > bLen { return .Greater }
+	.Equal
+}
+
+fun EventKindRank(kind: EventKind) -> I64 {
+	match kind {
+		.Remove => 0
+		.Create => 1
+		.Modify => 2
+		.Rename => 3
+	}
+}
+
+fun EventLess(a: WatchEvent, b: WatchEvent) -> Bool {
+	match ComparePathBytes(a.path, b.path) {
+		.Less => true
+		.Greater => false
+		.Equal => EventKindRank(a.kind) < EventKindRank(b.kind)
+	}
+}
+
+fun MergeSortEvents(var events: List[WatchEvent]) {
+	let n = events.Len()
+	if n <= 1 { return }
+	let aux = List[WatchEvent].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		aux.Push(events[i])
+		i += 1
+	}
+	var width: I64 = 1
+	for width < n {
+		var left: I64 = 0
+		for left < n {
+			let mid = if left + width < n { left + width } else { n }
+			let right = if left + width * 2 < n { left + width * 2 } else { n }
+			var li = left
+			var ri = mid
+			var out = left
+			for li < mid && ri < right {
+				if EventLess(events[li], events[ri]) || !EventLess(events[ri], events[li]) {
+					aux[out] = events[li]
+					li += 1
+				} else {
+					aux[out] = events[ri]
+					ri += 1
+				}
+				out += 1
+			}
+			for li < mid {
+				aux[out] = events[li]
+				li += 1
+				out += 1
+			}
+			for ri < right {
+				aux[out] = events[ri]
+				ri += 1
+				out += 1
+			}
+			left += width * 2
+		}
+		var k: I64 = 0
+		for k < n {
+			events[k] = aux[k]
+			k += 1
+		}
+		width = width * 2
+	}
+}
+
+/// Computes the deterministic difference between two point-in-time filesystem snapshots.
+///
+/// Emits `.Remove` for paths missing from `next`, `.Create` for paths added in `next`,
+/// and `.Modify` when `isDir`, `size`, or `contentHash` changed. Output is sorted by
+/// `(path, kind)` when more than one event is produced. No sorting or event allocation
+/// occurs when snapshots are identical.
+pub fun DiffSnapshots(prev: Map[String, FileSnapshot], next: Map[String, FileSnapshot]) -> List[WatchEvent] {
+	var events: List[WatchEvent] = []
+	let prevKeys = prev.Keys()
+	let pLen = prevKeys.Len()
+	var pi: I64 = 0
+	for pi < pLen {
+		let p = prevKeys[pi]
+		pi += 1
+		let oldSnap = match prev.Get(p) {
+			.Some(v) => v
+			.None => continue
+		}
+		match next.Get(p) {
+			.Some(newSnap) => {
+				if oldSnap.isDir != newSnap.isDir || oldSnap.size != newSnap.size || oldSnap.contentHash != newSnap.contentHash {
+					events.Push(WatchEvent{
+						path: p
+						kind: .Modify
+						isDir: newSnap.isDir
+						size: newSnap.size
+						contentHash: newSnap.contentHash
+					})
+				}
+			}
+			.None => {
+				events.Push(WatchEvent{
+					path: p
+					kind: .Remove
+					isDir: oldSnap.isDir
+					size: oldSnap.size
+					contentHash: oldSnap.contentHash
+				})
+			}
+		}
+	}
+	let nextKeys = next.Keys()
+	let nLen = nextKeys.Len()
+	var ni: I64 = 0
+	for ni < nLen {
+		let p = nextKeys[ni]
+		ni += 1
+		if prev.Has(p) { continue }
+		match next.Get(p) {
+			.Some(newSnap) => {
+				events.Push(WatchEvent{
+					path: p
+					kind: .Create
+					isDir: newSnap.isDir
+					size: newSnap.size
+					contentHash: newSnap.contentHash
+				})
+			}
+			.None => {}
+		}
+	}
+	if events.Len() > 1 {
+		MergeSortEvents(var events)
+	}
+	events
+}

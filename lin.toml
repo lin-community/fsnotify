@@ -1,0 +1,10 @@
+[package]
+name = "fsnotify"
+version = "0.1.0"
+lin = ">=0.20.0"
+entry = "src"
+description = "Zero-dependency pure-Lin cross-platform polling file watcher with FNV-1a 64-bit content hashing, symlink protection, and Sans-IO snapshot diffing."
+description_zh = "零依赖纯 Lin 跨平台文件监听库，提供 FNV-1a 64 位流式内容哈希、符号链接防护、路径校验与纯 Sans-IO 快照差分核。"
+license = "Apache-2.0"
+
+[dependencies]

@@ -1,0 +1,149 @@
+//! Core public data types, resource limits, and options for `fsnotify`.
+
+/// Filesystem change event classification.
+pub enum EventKind {
+	Create
+	Modify
+	Remove
+	Rename
+}
+
+def EventKind: Eq, ToString {
+	/// Returns `true` if both event kinds are identical.
+	pub fun Eq(self, other: EventKind) -> Bool {
+		match self {
+			.Create => match other {
+				.Create => true
+				_ => false
+			}
+			.Modify => match other {
+				.Modify => true
+				_ => false
+			}
+			.Remove => match other {
+				.Remove => true
+				_ => false
+			}
+			.Rename => match other {
+				.Rename => true
+				_ => false
+			}
+		}
+	}
+
+	/// Returns the stable variant name for diagnostics.
+	pub fun ToString(self) -> String {
+		match self {
+			.Create => "Create"
+			.Modify => "Modify"
+			.Remove => "Remove"
+			.Rename => "Rename"
+		}
+	}
+}
+
+/// A single filesystem observation emitted by `DiffSnapshots`, `PollOnce`, or `Start`.
+pub struct WatchEvent {
+	pub path: String
+	pub kind: EventKind
+	pub isDir: Bool
+	pub size: I64
+	pub contentHash: U64
+}
+
+def WatchEvent: Eq, ToString {
+	/// Returns `true` if all event fields are equal.
+	pub fun Eq(self, other: WatchEvent) -> Bool {
+		self.path == other.path && self.kind == other.kind && self.isDir == other.isDir && self.size == other.size && self.contentHash == other.contentHash
+	}
+
+	/// Formats the event for logging and debugging.
+	pub fun ToString(self) -> String {
+		let tag = if self.isDir { "dir" } else { "file" }
+		self.kind.ToString() + " " + tag + " " + self.path + " size=" + self.size.ToString() + " hash=" + self.contentHash.ToString()
+	}
+}
+
+/// Pre-allocation and traversal safety budgets enforced by `Watcher`.
+pub struct WatchLimits {
+	pub maxWatches: I64 = 128
+	pub maxTrackedFiles: I64 = 50000
+	pub maxDepth: I64 = 32
+	pub maxEventsQueue: I64 = 4096
+	pub maxHashFileBytes: I64 = 16777216
+}
+
+def WatchLimits {
+	/// Returns the default safety limits.
+	pub fun Default() -> WatchLimits {
+		WatchLimits{}
+	}
+}
+
+/// Configuration for `Watcher.New`.
+pub struct WatchOptions {
+	pub recursive: Bool = true
+	pub pollIntervalMs: I64 = 100
+	pub debounceMs: I64 = 50
+	pub followSymlinks: Bool = false
+	pub ignoreNames: List[String] = [".git", ".lin", "node_modules"]
+	pub limits: WatchLimits = WatchLimits{}
+}
+
+def WatchOptions {
+	/// Returns the default watch options.
+	pub fun Default() -> WatchOptions {
+		WatchOptions{}
+	}
+}
+
+/// Point-in-time snapshot entry produced by directory scanning and consumed by `DiffSnapshots`.
+///
+/// Because `std.fs.Metadata` in Lin 0.20.2 does not expose `mtime`, files up to
+/// `WatchLimits.maxHashFileBytes` are fingerprinted with a streaming FNV-1a 64-bit
+/// `contentHash`. Larger files fall back to `size`-only comparison (`contentHash == 0`).
+pub struct FileSnapshot {
+	pub path: String
+	pub isDir: Bool
+	pub size: I64
+	pub contentHash: U64
+}
+
+def FileSnapshot: Eq {
+	/// Returns `true` if all snapshot fields match.
+	pub fun Eq(self, other: FileSnapshot) -> Bool {
+		self.path == other.path && self.isDir == other.isDir && self.size == other.size && self.contentHash == other.contentHash
+	}
+}
+
+/// Validates that all `WatchLimits` fields are within safe, non-negative bounds.
+pub fun ValidateLimits(limits: WatchLimits) -> Unit ! WatchError {
+	if limits.maxWatches <= 0 {
+		return .Err(WatchError.New(.LimitExceeded, "maxWatches must be positive"))
+	}
+	if limits.maxTrackedFiles <= 0 {
+		return .Err(WatchError.New(.LimitExceeded, "maxTrackedFiles must be positive"))
+	}
+	if limits.maxDepth < 0 {
+		return .Err(WatchError.New(.LimitExceeded, "maxDepth must be non-negative"))
+	}
+	if limits.maxEventsQueue <= 0 {
+		return .Err(WatchError.New(.LimitExceeded, "maxEventsQueue must be positive"))
+	}
+	if limits.maxHashFileBytes < 0 {
+		return .Err(WatchError.New(.LimitExceeded, "maxHashFileBytes must be non-negative"))
+	}
+	.Ok(.())
+}
+
+/// Validates `WatchOptions` before constructing a `Watcher`.
+pub fun ValidateOptions(opts: WatchOptions) -> Unit ! WatchError {
+	try ValidateLimits(opts.limits)
+	if opts.pollIntervalMs < 0 {
+		return .Err(WatchError.New(.InvalidPath, "pollIntervalMs must be non-negative"))
+	}
+	if opts.debounceMs < 0 {
+		return .Err(WatchError.New(.InvalidPath, "debounceMs must be non-negative"))
+	}
+	.Ok(.())
+}

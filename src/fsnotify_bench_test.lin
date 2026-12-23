@@ -1,0 +1,115 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
+
+import std.fs
+import std.os
+import std.path
+import std.testing
+import std.time
+
+fun BuildBenchSnapshot(count: I64, mutateEvery: I64, salt: I64) -> Map[String, FileSnapshot] {
+	let m = Map[String, FileSnapshot].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		let p = "/bench/dir/file-" + i.ToString() + ".txt"
+		let h = if mutateEvery > 0 && i % mutateEvery == 0 { (i + salt + 100000) as U64 } else { (i + 1) as U64 }
+		m.Set(p, FileSnapshot{
+			path: p
+			isDir: false
+			size: 256 + i % 64
+			contentHash: h
+		})
+		i += 1
+	}
+	m
+}
+
+@Bench
+fun BenchDiffSnapshots1k(b: ^testing.Bench) {
+	let prev = BuildBenchSnapshot(1000, 0, 0)
+	let next = BuildBenchSnapshot(1000, 20, 7)
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let evs = DiffSnapshots(prev, next)
+		sink[0] = sink[0] + evs.Len()
+		b.Keep(evs.Len())
+	})
+	b.Keep(sink[0])
+}
+
+@Bench
+fun BenchDiffSnapshots10kNoChange(b: ^testing.Bench) {
+	let prev = BuildBenchSnapshot(10000, 0, 0)
+	let next = BuildBenchSnapshot(10000, 0, 0)
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let evs = DiffSnapshots(prev, next)
+		sink[0] = sink[0] + evs.Len()
+		b.Keep(evs.Len())
+	})
+	b.Keep(sink[0])
+}
+
+@Bench
+fun BenchIgnoreFilter1k(b: ^testing.Bench) {
+	let names: List[String] = []
+	var i: I64 = 0
+	for i < 1000 {
+		if i % 10 == 0 {
+			names.Push(".git")
+		} else if i % 10 == 3 {
+			names.Push("node_modules")
+		} else if i % 10 == 7 {
+			names.Push(".lin")
+		} else {
+			names.Push("module_" + i.ToString() + ".lin")
+		}
+		i += 1
+	}
+	let filter = IgnoreFilter.New([".git", ".lin", "node_modules"])
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		var hits: I64 = 0
+		var j: I64 = 0
+		for j < names.Len() {
+			if filter.IsIgnored(names[j]) {
+				hits += 1
+			}
+			j += 1
+		}
+		sink[0] = sink[0] + hits
+		b.Keep(hits)
+	})
+	b.Keep(sink[0])
+}
+
+@Bench
+fun BenchPollSmallDir(b: ^testing.Bench) {
+	let base = os.TempDir()
+	let dir = path.Path.New(base).Join("fsnotify-bench-" + time.NowNanos().ToString()).AsString()
+	_ = fs.EnsureDir(dir)
+	defer {
+		_ = fs.RemoveAll(dir)
+	}
+	var i: I64 = 0
+	for i < 8 {
+		_ = fs.WriteText(path.Path.New(dir).Join("f" + i.ToString() + ".txt").AsString(), "sample payload content")
+		i += 1
+	}
+	let w = match Watcher.New(WatchOptions.Default()) {
+		.Ok(inst) => inst
+		.Err(_) => panic "bench Watcher.New failed"
+	}
+	defer w.Close()
+	_ = w.Add(dir)
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		match w.PollOnce() {
+			.Ok(evs) => {
+				sink[0] = sink[0] + 1
+				b.Keep(evs.Len())
+			}
+			.Err(_) => b.Keep(-1)
+		}
+	})
+	b.Keep(sink[0])
+}

@@ -1,0 +1,509 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
+
+import std.fs
+import std.path
+import std.process
+import std.testing
+import std.time
+
+// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-076 — always create a unique subdir inside t.TempDir().
+fun UniqueTestDir(t: ^testing.Test, tag: String) -> String {
+	let base = t.TempDir()
+	let sub = path.Path.New(base).Join(tag + "-" + time.NowNanos().ToString()).AsString()
+	match fs.EnsureDir(sub) {
+		.Ok(_) => sub
+		.Err(e) => {
+			t.Error("failed to create unique test dir: " + e.ToString())
+			sub
+		}
+	}
+}
+
+fun MustWriteFile(t: ^testing.Test, filePath: String, content: String) {
+	match fs.WriteText(filePath, content) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("failed to write " + filePath + ": " + e.ToString())
+	}
+}
+
+fun MustNewWatcher(t: ^testing.Test, opts: WatchOptions) -> Watcher {
+	match Watcher.New(opts) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Error("Watcher.New failed: " + e.ToString())
+			panic "Watcher.New failed"
+		}
+	}
+}
+
+fun FindEvent(events: List[WatchEvent], targetPath: String, kind: EventKind) -> Bool {
+	let cleanTarget = path.Path.New(targetPath).Clean().AsString()
+	var i: I64 = 0
+	for i < events.Len() {
+		let ev = events[i]
+		if ev.path == cleanTarget && ev.kind == kind { return true }
+		i += 1
+	}
+	false
+}
+
+// Keep concurrent --race test at the top of the file (charter C19).
+@Test
+fun TestWatcherConcurrentRace(t: ^testing.Test) {
+	let dir = UniqueTestDir(t, "race")
+	let initialFile = path.Path.New(dir).Join("seed.txt").AsString()
+	MustWriteFile(t, initialFile, "seed-0")
+
+	let w = MustNewWatcher(t, WatchOptions{ pollIntervalMs: 20; debounceMs: 0 })
+	match w.Add(dir) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("Add failed: " + e.ToString())
+	}
+
+	let tasks: List[Task[I64]] = []
+	var worker: I64 = 0
+	for worker < 4 {
+		let id = worker
+		let task = spawn {
+			var okCount: I64 = 0
+			var iter: I64 = 0
+			for iter < 40 {
+				if id == 0 {
+					let p = path.Path.New(dir).Join("w0-" + (iter % 5).ToString() + ".txt").AsString()
+					_ = fs.WriteText(p, "val-" + iter.ToString())
+					okCount += 1
+				} else {
+					match w.PollOnce() {
+						.Ok(_) => {
+							okCount += 1
+						}
+						.Err(_) => {}
+					}
+				}
+				if id == 3 && iter == 15 {
+					let sub = path.Path.New(dir).Join("extra").AsString()
+					if let .Ok(_) = fs.EnsureDir(sub) {
+						_ = w.Add(sub)
+						_ = w.Remove(sub)
+					}
+				}
+				iter += 1
+			}
+			okCount
+		}
+		tasks.Push(task)
+		worker += 1
+	}
+	var totalOk: I64 = 0
+	var ti: I64 = 0
+	for ti < tasks.Len() {
+		totalOk += tasks[ti].Join()
+		ti += 1
+	}
+	t.Equal(totalOk, 160)
+	w.Close()
+	w.Close()
+}
+
+@Test
+fun TestWatcherPollCreateModifyRemove(t: ^testing.Test) {
+	let dir = UniqueTestDir(t, "crud")
+	let f1 = path.Path.New(dir).Join("alpha.txt").AsString()
+	let f2 = path.Path.New(dir).Join("beta.txt").AsString()
+	MustWriteFile(t, f1, "aaaa")
+
+	let w = MustNewWatcher(t, WatchOptions.Default())
+	defer w.Close()
+	match w.Add(dir) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Error("Add failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Baseline poll is empty
+	let base = match w.PollOnce() {
+		.Ok(evs) => evs
+		.Err(e) => {
+			t.Error("baseline PollOnce failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(base.Len(), 0)
+
+	// Create beta.txt + same-size modify alpha.txt (tests FNV-1a contentHash detection!)
+	MustWriteFile(t, f2, "hello world")
+	MustWriteFile(t, f1, "bbbb")
+	let evs1 = match w.PollOnce() {
+		.Ok(evs) => evs
+		.Err(e) => {
+			t.Error("PollOnce 1 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(FindEvent(evs1, f2, .Create), "expected Create for beta.txt")
+	t.Assert(FindEvent(evs1, f1, .Modify), "expected Modify for same-size edit of alpha.txt")
+
+	// Remove alpha.txt
+	match fs.Remove(f1) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("Remove failed: " + e.ToString())
+	}
+	let evs2 = match w.PollOnce() {
+		.Ok(evs) => evs
+		.Err(e) => {
+			t.Error("PollOnce 2 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(evs2.Len(), 1)
+	t.Assert(FindEvent(evs2, f1, .Remove), "expected Remove for alpha.txt")
+}
+
+@Test
+fun TestWatcherIgnoreAndNonRecursive(t: ^testing.Test) {
+	let dir = UniqueTestDir(t, "ignore")
+	let gitDir = path.Path.New(dir).Join(".git").AsString()
+	let nmDir = path.Path.New(dir).Join("node_modules").AsString()
+	let subDir = path.Path.New(dir).Join("sub").AsString()
+	t.Assert(fs.EnsureDir(gitDir).Ok() != .None)
+	t.Assert(fs.EnsureDir(nmDir).Ok() != .None)
+	t.Assert(fs.EnsureDir(subDir).Ok() != .None)
+
+	let w = MustNewWatcher(t, WatchOptions.Default())
+	defer w.Close()
+	match w.Add(dir) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("Add failed: " + e.ToString())
+	}
+	MustWriteFile(t, path.Path.New(gitDir).Join("HEAD").AsString(), "ref: main")
+	MustWriteFile(t, path.Path.New(nmDir).Join("pkg.js").AsString(), "module.exports = {}")
+	let visible = path.Path.New(subDir).Join("app.lin").AsString()
+	MustWriteFile(t, visible, "pub fun Hi() {}")
+
+	let evs = match w.PollOnce() {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Error("PollOnce failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(evs.Len(), 1)
+	t.Assert(FindEvent(evs, visible, .Create), "only sub/app.lin should be reported")
+
+	// Non-recursive watcher ignores files created inside subdirectories
+	let wFlat = MustNewWatcher(t, WatchOptions{ recursive: false })
+	defer wFlat.Close()
+	match wFlat.Add(dir) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("wFlat Add failed: " + e.ToString())
+	}
+	MustWriteFile(t, path.Path.New(subDir).Join("nested.txt").AsString(), "ignored")
+	let topFile = path.Path.New(dir).Join("top.txt").AsString()
+	MustWriteFile(t, topFile, "tracked")
+	let flatEvs = match wFlat.PollOnce() {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Error("wFlat PollOnce failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(flatEvs.Len(), 1)
+	t.Assert(FindEvent(flatEvs, topFile, .Create))
+}
+
+@Test
+fun TestWatcherLargeFileSizeOnlyFallback(t: ^testing.Test) {
+	let dir = UniqueTestDir(t, "sizeonly")
+	let big = path.Path.New(dir).Join("big.bin").AsString()
+	MustWriteFile(t, big, "0123456789ABCDEF") // 16 bytes > cap 8
+
+	let w = MustNewWatcher(t, WatchOptions{ limits: WatchLimits{ maxHashFileBytes: 8 } })
+	defer w.Close()
+	match w.Add(dir) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("Add failed: " + e.ToString())
+	}
+
+	// Same-size overwrite above maxHashFileBytes should NOT re-hash (stays size-only -> 0 events)
+	MustWriteFile(t, big, "FEDCBA9876543210")
+	let sameSizeEvs = match w.PollOnce() {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Error("PollOnce failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(sameSizeEvs.Len(), 0)
+
+	// Size change MUST emit Modify with contentHash == 0
+	MustWriteFile(t, big, "0123456789ABCDEF_EXTRA")
+	let resizedEvs = match w.PollOnce() {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Error("PollOnce failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(resizedEvs.Len(), 1)
+	t.Equal(resizedEvs[0].kind, .Modify)
+	t.Equal(resizedEvs[0].contentHash, 0u64)
+}
+
+@Test
+fun TestWatcherRemoveRootDeletedAndClosed(t: ^testing.Test) {
+	let dir = UniqueTestDir(t, "lifecycle")
+	let f = path.Path.New(dir).Join("note.txt").AsString()
+	MustWriteFile(t, f, "hi")
+
+	let w = MustNewWatcher(t, WatchOptions.Default())
+	// Idempotent Add
+	match w.Add(dir) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("first Add failed: " + e.ToString())
+	}
+	match w.Add(dir) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("second Add failed: " + e.ToString())
+	}
+	t.Assert(w.Remove(dir), "first Remove should return true")
+	t.Assert(!w.Remove(dir), "second Remove should return false")
+
+	// Re-add then delete root directory -> PollOnce emits Remove events
+	match w.Add(dir) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("re-Add failed: " + e.ToString())
+	}
+	match fs.RemoveAll(dir) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("RemoveAll failed: " + e.ToString())
+	}
+	let evs = match w.PollOnce() {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Error("PollOnce after RemoveAll failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(FindEvent(evs, f, .Remove), "expected Remove event for deleted file")
+	t.Assert(FindEvent(evs, dir, .Remove), "expected Remove event for deleted root")
+
+	w.Close()
+	w.Close()
+	match w.Add(dir) {
+		.Ok(_) => t.Error("expected Closed on Add")
+		.Err(e) => t.Equal(e.kind, .Closed)
+	}
+	match w.PollOnce() {
+		.Ok(_) => t.Error("expected Closed on PollOnce")
+		.Err(e) => t.Equal(e.kind, .Closed)
+	}
+	match w.Start() {
+		.Ok(_) => t.Error("expected Closed on Start")
+		.Err(e) => t.Equal(e.kind, .Closed)
+	}
+}
+
+@Test
+fun TestWatcherAdversarialLimitsAndPaths(t: ^testing.Test) {
+	let dir = UniqueTestDir(t, "limits")
+	let d1 = path.Path.New(dir).Join("d1").AsString()
+	let d2 = path.Path.New(dir).Join("d2").AsString()
+	let deep = path.Path.New(d1).Join("nested").AsString()
+	t.Assert(fs.EnsureDir(deep).Ok() != .None)
+	t.Assert(fs.EnsureDir(d2).Ok() != .None)
+	MustWriteFile(t, path.Path.New(deep).Join("leaf.txt").AsString(), "x")
+
+	// Path validation & NotFound
+	let w = MustNewWatcher(t, WatchOptions{
+		limits: WatchLimits{ maxWatches: 1; maxTrackedFiles: 100; maxDepth: 10 }
+	})
+	defer w.Close()
+	match w.Add("") {
+		.Ok(_) => t.Error("expected InvalidPath")
+		.Err(e) => t.Equal(e.kind, .InvalidPath)
+	}
+	match w.Add(dir + "\0bad") {
+		.Ok(_) => t.Error("expected InvalidPath for NUL")
+		.Err(e) => t.Equal(e.kind, .InvalidPath)
+	}
+	match w.Add(dir + "/../escape") {
+		.Ok(_) => t.Error("expected InvalidPath for traversal")
+		.Err(e) => t.Equal(e.kind, .InvalidPath)
+	}
+	match w.Add(path.Path.New(dir).Join("missing").AsString()) {
+		.Ok(_) => t.Error("expected NotFound")
+		.Err(e) => t.Equal(e.kind, .NotFound)
+	}
+
+	// maxWatches boundary: 1 succeeds, 2 fails
+	match w.Add(d1) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("first watch should pass: " + e.ToString())
+	}
+	match w.Add(d2) {
+		.Ok(_) => t.Error("second watch should fail with LimitExceeded")
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+	}
+
+	// maxDepth boundary: leaf is at depth 2 relative to d1 -> maxDepth=2 passes, maxDepth=1 fails
+	let wDepthOk = MustNewWatcher(t, WatchOptions{ limits: WatchLimits{ maxDepth: 2 } })
+	defer wDepthOk.Close()
+	match wDepthOk.Add(d1) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("maxDepth=2 should pass: " + e.ToString())
+	}
+	let wDepthFail = MustNewWatcher(t, WatchOptions{ limits: WatchLimits{ maxDepth: 1 } })
+	defer wDepthFail.Close()
+	match wDepthFail.Add(d1) {
+		.Ok(_) => t.Error("maxDepth=1 should fail with LimitExceeded")
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+	}
+
+	// maxTrackedFiles boundary: d1 has 3 entries (d1, nested, leaf.txt)
+	let wFilesOk = MustNewWatcher(t, WatchOptions{ limits: WatchLimits{ maxTrackedFiles: 3 } })
+	defer wFilesOk.Close()
+	match wFilesOk.Add(d1) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("maxTrackedFiles=3 should pass: " + e.ToString())
+	}
+	let wFilesFail = MustNewWatcher(t, WatchOptions{ limits: WatchLimits{ maxTrackedFiles: 2 } })
+	defer wFilesFail.Close()
+	match wFilesFail.Add(d1) {
+		.Ok(_) => t.Error("maxTrackedFiles=2 should fail with LimitExceeded")
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+	}
+
+	// maxEventsQueue boundary on PollOnce
+	let wQueue = MustNewWatcher(t, WatchOptions{ limits: WatchLimits{ maxEventsQueue: 1 } })
+	defer wQueue.Close()
+	match wQueue.Add(d2) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("wQueue Add failed: " + e.ToString())
+	}
+	MustWriteFile(t, path.Path.New(d2).Join("a.txt").AsString(), "1")
+	MustWriteFile(t, path.Path.New(d2).Join("b.txt").AsString(), "2")
+	match wQueue.PollOnce() {
+		.Ok(_) => t.Error("expected LimitExceeded for maxEventsQueue=1")
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+	}
+}
+
+@Test
+fun TestWatcherSymlinkBlocked(t: ^testing.Test) {
+	let base = UniqueTestDir(t, "symlink")
+	let targetDir = path.Path.New(base).Join("target").AsString()
+	let watchDir = path.Path.New(base).Join("watch").AsString()
+	let linkInWatch = path.Path.New(watchDir).Join("loop").AsString()
+	let rootLink = path.Path.New(base).Join("rootlink").AsString()
+	t.Assert(fs.EnsureDir(targetDir).Ok() != .None)
+	t.Assert(fs.EnsureDir(watchDir).Ok() != .None)
+	MustWriteFile(t, path.Path.New(targetDir).Join("secret.txt").AsString(), "hidden")
+
+	var linkOk = false
+	if BuildTarget.IS_UNIX {
+		var c1 = process.Command.New("ln")
+		let a1 = ["-s", targetDir, rootLink]
+		c1.Args(a1.AsSlice())
+		var c2 = process.Command.New("ln")
+		let a2 = ["-s", watchDir, linkInWatch]
+		c2.Args(a2.AsSlice())
+		if let .Ok(o1) = c1.Output() {
+			if let .Ok(o2) = c2.Output() {
+				linkOk = o1.IsSuccess() && o2.IsSuccess()
+			}
+		}
+	}
+	if !linkOk {
+		// Skip gracefully on platforms/environments where symlink creation is unavailable.
+		return
+	}
+
+	let w = MustNewWatcher(t, WatchOptions{ followSymlinks: false })
+	defer w.Close()
+	match w.Add(rootLink) {
+		.Ok(_) => t.Error("expected SymlinkBlocked for symlink root")
+		.Err(e) => t.Equal(e.kind, .SymlinkBlocked)
+	}
+	// Directory containing a self-referential symlink cycle must NOT hang or follow loop
+	match w.Add(watchDir) {
+		.Ok(_) => {}
+		.Err(e) => t.Error("watchDir Add should succeed by skipping inner symlink: " + e.ToString())
+	}
+	let evs = match w.PollOnce() {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Error("PollOnce failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(evs.Len(), 0)
+}
+
+@Test
+fun TestWatcherStartAndCleanShutdown(t: ^testing.Test) {
+	let dir = UniqueTestDir(t, "startstop")
+	let f = path.Path.New(dir).Join("live.txt").AsString()
+
+	let w = MustNewWatcher(t, WatchOptions{ pollIntervalMs: 30; debounceMs: 0 })
+	match w.Add(dir) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Error("Add failed: " + e.ToString())
+			return
+		}
+	}
+	let ch = match w.Start() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Error("Start failed: " + e.ToString())
+			return
+		}
+	}
+	// Idempotent Start returns channel cleanly
+	match w.Start() {
+		.Ok(_) => {}
+		.Err(e) => t.Error("second Start failed: " + e.ToString())
+	}
+
+	MustWriteFile(t, f, "event-payload")
+	let received = match ch.RecvTimeoutMs(1000) {
+		.Ok(ev) => ev
+		.Empty => {
+			t.Error("timed out waiting for background WatchEvent")
+			w.Close()
+			return
+		}
+		.Closed => {
+			t.Error("event channel closed unexpectedly")
+			w.Close()
+			return
+		}
+	}
+	t.Equal(received.kind, .Create)
+	t.Equal(received.path, path.Path.New(f).Clean().AsString())
+
+	let closeStart = time.NowNanos()
+	w.Close()
+	let closeMs = (time.NowNanos() - closeStart) / 1000000
+	t.Assert(closeMs < 500, "Close must shut down in <500ms, got " + closeMs.ToString() + "ms")
+
+	// Verify channel closes cleanly after shutdown
+	match ch.RecvTimeoutMs(200) {
+		.Closed => {}
+		.Empty => t.Error("expected event channel to be closed after Close()")
+		.Ok(_) => {}
+	}
+
+	// Verify even a long pollIntervalMs shuts down immediately (<500ms)
+	let wLong = MustNewWatcher(t, WatchOptions{ pollIntervalMs: 5000; debounceMs: 50 })
+	match wLong.Start() {
+		.Ok(_) => {}
+		.Err(e) => t.Error("wLong Start failed: " + e.ToString())
+	}
+	let longStart = time.NowNanos()
+	wLong.Close()
+	let longMs = (time.NowNanos() - longStart) / 1000000
+	t.Assert(longMs < 500, "long-poll Close must wake immediately (<500ms), got " + longMs.ToString() + "ms")
+}

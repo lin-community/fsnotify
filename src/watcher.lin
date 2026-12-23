@@ -1,0 +1,401 @@
+//! Thread-safe cross-platform polling `Watcher` with bounded event delivery and clean shutdown.
+
+@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
+
+import core.math
+import std.time
+
+struct PendingEvent {
+	event: WatchEvent
+	lastSeenNanos: I64
+}
+
+struct WatcherState {
+	opts: WatchOptions
+	ignoreFilter: IgnoreFilter
+	roots: List[String]
+	snapshot: Map[String, FileSnapshot]
+	closed: Bool
+	started: Bool
+	stopCh: Channel[Bool]
+	doneCh: Channel[Bool]
+	hasRunner: Bool
+	eventCh: ?Channel[WatchEvent]
+}
+
+/// Thread-safe polling filesystem watcher backed by a boxed state and sibling `Channel[Bool](1)` lock.
+pub struct Watcher {
+	state: ^WatcherState
+	lock: Channel[Bool]
+}
+
+fun AcquireLock(lock: Channel[Bool]) {
+	_ = <-lock
+}
+
+fun ReleaseLock(lock: Channel[Bool]) {
+	_ = lock.TrySend(true)
+}
+
+fun CloneStrings(src: List[String]) -> List[String] {
+	let out = List[String].WithCapacity(src.Len())
+	var i: I64 = 0
+	for i < src.Len() {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+fun CloneOptions(opts: WatchOptions) -> WatchOptions {
+	WatchOptions{
+		recursive: opts.recursive
+		pollIntervalMs: opts.pollIntervalMs
+		debounceMs: opts.debounceMs
+		followSymlinks: opts.followSymlinks
+		ignoreNames: CloneStrings(opts.ignoreNames)
+		limits: opts.limits
+	}
+}
+
+fun ContainsRoot(roots: List[String], target: String) -> Bool {
+	var i: I64 = 0
+	for i < roots.Len() {
+		if roots[i] == target { return true }
+		i += 1
+	}
+	false
+}
+
+fun FlushExpiredPending(pending: Map[String, PendingEvent], ch: Channel[WatchEvent], nowNanos: I64, debounceNanos: I64) {
+	let keys = pending.Keys()
+	var i: I64 = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		i += 1
+		match pending.Get(k) {
+			.Some(item) => {
+				if nowNanos.SaturatingSub(item.lastSeenNanos) >= debounceNanos {
+					_ = pending.Delete(k)
+					_ = ch.TrySend(item.event)
+				}
+			}
+			.None => {}
+		}
+	}
+}
+
+fun MergePendingEvent(pending: Map[String, PendingEvent], ev: WatchEvent, nowNanos: I64) {
+	match pending.Get(ev.path) {
+		.Some(prevItem) => {
+			match CoalesceEvent(prevItem.event.kind, ev.kind) {
+				.Some(mergedKind) => {
+					pending.Set(ev.path, PendingEvent{
+						event: WatchEvent{
+							path: ev.path
+							kind: mergedKind
+							isDir: ev.isDir
+							size: ev.size
+							contentHash: ev.contentHash
+						}
+						lastSeenNanos: nowNanos
+					})
+				}
+				.None => {
+					_ = pending.Delete(ev.path)
+				}
+			}
+		}
+		.None => {
+			pending.Set(ev.path, PendingEvent{ event: ev; lastSeenNanos: nowNanos })
+		}
+	}
+}
+
+fun RunBackgroundLoop(w: Watcher, ch: Channel[WatchEvent], stopCh: Channel[Bool], doneCh: Channel[Bool], pollIntervalMs: I64, debounceMs: I64) {
+	let pending = Map[String, PendingEvent].New()
+	let baseWaitMs = if pollIntervalMs <= 0 { 10 } else { pollIntervalMs }
+	let debounceNanos = debounceMs.SaturatingMul(1000000)
+
+	for true {
+		let waitMs = if debounceMs > 0 && pending.Len() > 0 && debounceMs < baseWaitMs { debounceMs } else { baseWaitMs }
+		match stopCh.RecvTimeoutMs(waitMs) {
+			.Ok(_) => break
+			.Closed => break
+			.Empty => {}
+		}
+		match w.PollOnce() {
+			.Ok(events) => {
+				if debounceMs <= 0 {
+					var i: I64 = 0
+					for i < events.Len() {
+						_ = ch.TrySend(events[i])
+						i += 1
+					}
+				} else {
+					let nowNanos = time.NowNanos()
+					var i: I64 = 0
+					for i < events.Len() {
+						MergePendingEvent(pending, events[i], nowNanos)
+						i += 1
+					}
+					FlushExpiredPending(pending, ch, nowNanos, debounceNanos)
+				}
+			}
+			.Err(e) => {
+				if e.kind == .Closed { break }
+			}
+		}
+		if debounceMs > 0 && pending.Len() > 0 {
+			FlushExpiredPending(pending, ch, time.NowNanos(), debounceNanos)
+		}
+	}
+	var outCh = ch
+	outCh.Close()
+	_ = doneCh.TrySend(true)
+	var dCh = doneCh
+	dCh.Close()
+}
+
+def Watcher {
+	/// Constructs a new `Watcher` with validated `opts`.
+	pub fun New(opts: WatchOptions) -> Watcher ! WatchError {
+		try ValidateOptions(opts)
+		let ownedOpts = CloneOptions(opts)
+		let filter = IgnoreFilter.New(ownedOpts.ignoreNames)
+		let sem = Channel[Bool].New(1)
+		_ = sem.TrySend(true)
+		let st = box WatcherState{
+			opts: ownedOpts
+			ignoreFilter: filter
+			roots: List[String].New()
+			snapshot: Map[String, FileSnapshot].New()
+			closed: false
+			started: false
+			stopCh: Channel[Bool].New(1)
+			doneCh: Channel[Bool].New(1)
+			hasRunner: false
+			eventCh: .None
+		}
+		.Ok(Watcher{ state: st; lock: sem })
+	}
+
+	/// Registers `root` for watching and captures its initial baseline snapshot.
+	///
+	/// Adding an already-watched path is idempotent. Rejects invalid paths, traversal
+	/// segments, missing roots, symlinks (unless `followSymlinks` is enabled), and
+	/// roots exceeding `maxWatches`, `maxTrackedFiles`, or `maxDepth`.
+	pub fun Add(self, root: String) -> Unit ! WatchError {
+		let cleanRoot = try NormalizeWatchPath(root)
+		let st = self.state
+		AcquireLock(self.lock)
+		if (*st).closed {
+			ReleaseLock(self.lock)
+			return .Err(WatchError.New(.Closed, "watcher is closed"))
+		}
+		if ContainsRoot((*st).roots, cleanRoot) {
+			ReleaseLock(self.lock)
+			return .Ok(.())
+		}
+		if (*st).roots.Len() >= (*st).opts.limits.maxWatches {
+			let limit = (*st).opts.limits.maxWatches
+			ReleaseLock(self.lock)
+			return .Err(WatchError.New(.LimitExceeded, "maxWatches exceeded: " + limit.ToString()))
+		}
+		let optsCopy = CloneOptions((*st).opts)
+		let filterCopy = (*st).ignoreFilter
+		ReleaseLock(self.lock)
+
+		let scanned = Map[String, FileSnapshot].New()
+		try ScanRootInto(cleanRoot, optsCopy, filterCopy, scanned, false)
+
+		AcquireLock(self.lock)
+		if (*st).closed {
+			ReleaseLock(self.lock)
+			return .Err(WatchError.New(.Closed, "watcher is closed"))
+		}
+		if ContainsRoot((*st).roots, cleanRoot) {
+			ReleaseLock(self.lock)
+			return .Ok(.())
+		}
+		if (*st).roots.Len() >= (*st).opts.limits.maxWatches {
+			let limit = (*st).opts.limits.maxWatches
+			ReleaseLock(self.lock)
+			return .Err(WatchError.New(.LimitExceeded, "maxWatches exceeded: " + limit.ToString()))
+		}
+		let keys = scanned.Keys()
+		var newEntries: I64 = 0
+		var ci: I64 = 0
+		for ci < keys.Len() {
+			if !(*st).snapshot.Has(keys[ci]) {
+				newEntries += 1
+			}
+			ci += 1
+		}
+		if (*st).snapshot.Len() + newEntries > (*st).opts.limits.maxTrackedFiles {
+			let limit = (*st).opts.limits.maxTrackedFiles
+			ReleaseLock(self.lock)
+			return .Err(WatchError.New(.LimitExceeded, "maxTrackedFiles exceeded: " + limit.ToString()))
+		}
+		(*st).roots.Push(cleanRoot)
+		var mi: I64 = 0
+		for mi < keys.Len() {
+			let k = keys[mi]
+			mi += 1
+			match scanned.Get(k) {
+				.Some(snap) => (*st).snapshot.Set(k, snap)
+				.None => {}
+			}
+		}
+		ReleaseLock(self.lock)
+		.Ok(.())
+	}
+
+	/// Stops watching `root` and removes its tracked snapshot entries.
+	/// Returns `true` if `root` was registered, `false` otherwise.
+	pub fun Remove(self, root: String) -> Bool {
+		let cleanRoot = match NormalizeWatchPath(root) {
+			.Ok(p) => p
+			.Err(_) => return false
+		}
+		let st = self.state
+		AcquireLock(self.lock)
+		if (*st).closed {
+			ReleaseLock(self.lock)
+			return false
+		}
+		var foundIdx: I64 = -1
+		var i: I64 = 0
+		for i < (*st).roots.Len() {
+			if (*st).roots[i] == cleanRoot {
+				foundIdx = i
+				break
+			}
+			i += 1
+		}
+		if foundIdx < 0 {
+			ReleaseLock(self.lock)
+			return false
+		}
+		let newRoots = List[String].WithCapacity((*st).roots.Len() - 1)
+		var ri: I64 = 0
+		for ri < (*st).roots.Len() {
+			if ri != foundIdx {
+				newRoots.Push((*st).roots[ri])
+			}
+			ri += 1
+		}
+		(*st).roots = newRoots
+
+		let keys = (*st).snapshot.Keys()
+		var ki: I64 = 0
+		for ki < keys.Len() {
+			let k = keys[ki]
+			ki += 1
+			if IsPathUnderRoot(cleanRoot, k) {
+				var stillWatched = false
+				var wr: I64 = 0
+				for wr < newRoots.Len() {
+					if IsPathUnderRoot(newRoots[wr], k) {
+						stillWatched = true
+						break
+					}
+					wr += 1
+				}
+				if !stillWatched {
+					_ = (*st).snapshot.Delete(k)
+				}
+			}
+		}
+		ReleaseLock(self.lock)
+		true
+	}
+
+	/// Performs one immediate scan across all watched roots and returns deterministic diff events.
+	pub fun PollOnce(self) -> List[WatchEvent] ! WatchError {
+		let st = self.state
+		AcquireLock(self.lock)
+		if (*st).closed {
+			ReleaseLock(self.lock)
+			return .Err(WatchError.New(.Closed, "watcher is closed"))
+		}
+		let rootsCopy = CloneStrings((*st).roots)
+		let optsCopy = CloneOptions((*st).opts)
+		let filterCopy = (*st).ignoreFilter
+		ReleaseLock(self.lock)
+
+		let nextSnap = try ScanRoots(rootsCopy, optsCopy, filterCopy)
+
+		AcquireLock(self.lock)
+		if (*st).closed {
+			ReleaseLock(self.lock)
+			return .Err(WatchError.New(.Closed, "watcher is closed"))
+		}
+		let events = DiffSnapshots((*st).snapshot, nextSnap)
+		if events.Len() > (*st).opts.limits.maxEventsQueue {
+			let limit = (*st).opts.limits.maxEventsQueue
+			ReleaseLock(self.lock)
+			return .Err(WatchError.New(.LimitExceeded, "maxEventsQueue exceeded: " + limit.ToString()))
+		}
+		(*st).snapshot = nextSnap
+		ReleaseLock(self.lock)
+		.Ok(events)
+	}
+
+	/// Starts the background polling coroutine and returns the bounded event channel.
+	/// Calling `Start` multiple times returns the already-created event channel.
+	pub fun Start(self) -> Channel[WatchEvent] ! WatchError {
+		let st = self.state
+		AcquireLock(self.lock)
+		if (*st).closed {
+			ReleaseLock(self.lock)
+			return .Err(WatchError.New(.Closed, "watcher is closed"))
+		}
+		if (*st).started {
+			match (*st).eventCh {
+				.Some(existing) => {
+					ReleaseLock(self.lock)
+					return .Ok(existing)
+				}
+				.None => {}
+			}
+		}
+		let ch = Channel[WatchEvent].New((*st).opts.limits.maxEventsQueue)
+		let stopCh = (*st).stopCh
+		let doneCh = (*st).doneCh
+		let pollMs = (*st).opts.pollIntervalMs
+		let debounceMs = (*st).opts.debounceMs
+		(*st).started = true
+		(*st).hasRunner = true
+		(*st).eventCh = .Some(ch)
+		ReleaseLock(self.lock)
+
+		let selfCopy = self
+		_ = spawn { RunBackgroundLoop(selfCopy, ch, stopCh, doneCh, pollMs, debounceMs) }
+		.Ok(ch)
+	}
+
+	/// Closes the watcher idempotently and waits for any background polling loop to exit.
+	pub fun Close(self) {
+		let st = self.state
+		AcquireLock(self.lock)
+		if (*st).closed {
+			ReleaseLock(self.lock)
+			return
+		}
+		(*st).closed = true
+		var stopCh = (*st).stopCh
+		let doneCh = (*st).doneCh
+		let hasRunner = (*st).hasRunner
+		ReleaseLock(self.lock)
+
+		stopCh.Close()
+		if hasRunner {
+			_ = doneCh.RecvTimeoutMs(2000)
+		}
+		AcquireLock(self.lock)
+		(*st).roots.Clear()
+		(*st).snapshot.Clear()
+		ReleaseLock(self.lock)
+	}
+}

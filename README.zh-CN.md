@@ -1,0 +1,129 @@
+# fsnotify
+
+零依赖、纯 [Lin](https://github.com/linlang-dev/lin) 跨平台文件监听库，提供流式 FNV-1a 64 位内容哈希、符号链接防护、路径穿越拦截与纯 Sans-IO 快照差分核。
+
+## 特性
+
+- **100% `[pure]` 零外部依赖**：不含 `std.ffi`、`@Extern`、`@Link`、`unsafe` 或外部子进程，在 Linux、macOS 与 Windows 上行为完全一致。
+- **内容级变更检测**：由于 Lin 0.20.2 的 `std.fs.Metadata` 暂不包含 `mtime` 字段，本库对不超过 `WatchLimits.maxHashFileBytes` 的文件执行流式 FNV-1a 64 位哈希（可精确检测**等长内容修改**）；超过上限的大文件自动退回仅比较 `size`（`contentHash == 0`），防止 OOM。
+- **Sans-IO 纯核心**：`DiffSnapshots`、`ValidatePathString`、`ValidateEntryName`、`IgnoreFilter`、`CoalesceEvent` 与 `Fnv1a64*` 不依赖文件系统、时钟或线程，可直接在 `wasm32` / `js` 等全部目标上编译。
+- **默认安全防护**：使用 `fs.Lstat`，默认 `followSymlinks: false` 拒绝符号链接根目录并跳过内部符号链接防环；拒绝空路径、NUL 字节、ASCII 控制字符与 `..` 路径穿越段；严格执行 `maxWatches`、`maxTrackedFiles`、`maxDepth`、`maxEventsQueue` 与 `maxHashFileBytes`。
+- **并发安全 `Watcher`**：内部采用堆箱 `^WatcherState` 与同级 `Channel[Bool](1)` 锁，文件扫描与哈希计算均在锁外执行；`Start()` 通过有界 `Channel[WatchEvent]` 推送事件，支持 `debounceMs` 合并与 `Close()` `<500ms` 干净停机。
+
+## 环境要求
+
+- Lin `>= 0.20.0`（已在 `0.20.2` 验证）
+
+## 快速上手
+
+在 `lin.toml` 中添加依赖：
+
+```toml
+[dependencies]
+fsnotify = { pkg = "lin-community/fsnotify", version = ">=0.1.0" }
+```
+
+使用 `PollOnce` 进行确定性轮询：
+
+```lin
+import fsnotify
+
+pub fun WatchExample(root: String) -> Unit ! fsnotify.WatchError {
+	let opts = fsnotify.WatchOptions{
+		recursive: true
+		pollIntervalMs: 100
+		debounceMs: 50
+		followSymlinks: false
+		ignoreNames: [".git", ".lin", "node_modules"]
+		limits: fsnotify.WatchLimits.Default()
+	}
+	let w = try fsnotify.Watcher.New(opts)
+	defer w.Close()
+
+	try w.Add(root)
+	let events = try w.PollOnce()
+	for ev in events {
+		Println(ev.ToString())
+	}
+	.Ok(.())
+}
+```
+
+使用 `Start` 开启后台监听：
+
+```lin
+import fsnotify
+
+pub fun WatchBackground(root: String) -> Unit ! fsnotify.WatchError {
+	let w = try fsnotify.Watcher.New(fsnotify.WatchOptions.Default())
+	defer w.Close()
+
+	try w.Add(root)
+	let ch = try w.Start()
+	match ch.RecvTimeoutMs(1000) {
+		.Ok(ev) => Println(ev.ToString())
+		.Empty => {}
+		.Closed => {}
+	}
+	.Ok(.())
+}
+```
+
+## 公开 API 概览
+
+| 符号 | 说明 |
+| --- | --- |
+| `WatchErrorKind` | `InvalidPath`、`NotFound`、`SymlinkBlocked`、`LimitExceeded`、`Closed`、`Io` |
+| `WatchError` | `{ kind: WatchErrorKind; message: String }` |
+| `EventKind` | `Create`、`Modify`、`Remove`、`Rename` |
+| `WatchEvent` | `{ path: String; kind: EventKind; isDir: Bool; size: I64; contentHash: U64 }` |
+| `WatchLimits` | `maxWatches` (128)、`maxTrackedFiles` (50000)、`maxDepth` (32)、`maxEventsQueue` (4096)、`maxHashFileBytes` (16777216) |
+| `WatchOptions` | `recursive`、`pollIntervalMs`、`debounceMs`、`followSymlinks`、`ignoreNames`、`limits` |
+| `FileSnapshot` | `{ path: String; isDir: Bool; size: I64; contentHash: U64 }` |
+| `DiffSnapshots(prev, next)` | 纯 Sans-IO 快照差分，返回按 `(path, kind)` 排序的 `List[WatchEvent]`（无变更时不分配事件、不排序） |
+| `Watcher` | `New(opts)`、`Add(root)`、`Remove(root)`、`PollOnce()`、`Start()`、`Close()` |
+| `IgnoreFilter` | `New(ignoreNames)`（`<= 8` 项线性扫描，更多项自动切换 `Set[String]`）、`IsIgnored(name)` |
+| `Fnv1a64Init` / `Fnv1a64Update` / `Fnv1a64Bytes` | 流式 `@NoGC` FNV-1a 64 位哈希函数 |
+| `ValidatePathString` / `ValidateEntryName` / `NormalizeWatchPath` | 严格路径与穿越校验 |
+| `CoalesceEvent(prev, next)` | 防抖窗口事件合并 |
+
+## 安全与资源预算
+
+- **符号链接防护**：始终先调用 `fs.Lstat`；默认 `followSymlinks: false` 时，符号链接根目录直接返回 `.SymlinkBlocked`，目录内符号链接直接跳过不追踪目标。开启 `followSymlinks: true` 时仍会记录已访问目标，检测循环引用并返回 `.SymlinkBlocked`。
+- **路径校验**：在词法规范化前拦截空路径、NUL（`\0`）、ASCII 控制字符（`< 0x20` 或 `0x7F`）以及 `..` 穿越段。
+- **硬上限**：严格执行 `maxWatches`、`maxTrackedFiles`、`maxDepth`、`maxEventsQueue` 与 `maxHashFileBytes`。若文件在读取哈希过程中增长超过 `maxHashFileBytes`，立即停止哈希并退回 `contentHash = 0`。
+- **有界背压**：后台线程使用非阻塞 `TrySend` 写入容量为 `maxEventsQueue` 的有界通道，消费端缓慢不会阻塞或死锁 `Close()`。
+
+## 已知限制（Known Limitations）
+
+- **纯轮询实现（无内核事件推送）**：为保持 100% 纯 Lin 零 FFI 跨平台可用，当前基于周期性目录扫描与流式 FNV-1a 哈希实现，而非 `inotify` / `kqueue` / `ReadDirectoryChangesW`。
+- **`EventKind.Rename`**：由于无操作系统 inode 与内核重命名配对信息，纯快照差分无法可靠区分「删除并新建同内容文件」与「重命名」，因此 `DiffSnapshots` 会发出 `.Remove` 与 `.Create`；枚举保留 `Rename` 以便未来原生后端平滑扩展。
+- **超大文件**：大于 `maxHashFileBytes`（默认 16 MiB）的文件仅通过 `size` 变更触发 `.Modify`，不检测等长原地修改。
+- **忽略规则**：`ignoreNames` 仅支持目录/文件名精确匹配，不支持通配符或 `.gitignore` 语法。
+
+## 性能基线（Performance Baselines）
+
+在 `Lin 0.20.2` / `aarch64-macos` 下实跑 `lin bench . --samples 5 --time 200ms`：
+
+| 基准用例 | Median | Mean | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchDiffSnapshots1k` | `3.1 ms` | `3.6 ms` | `71.1 KB` | `28` |
+| `BenchDiffSnapshots10kNoChange` | `32.5 ms` | `40.2 ms` | `1.0 MB` | `29` |
+| `BenchIgnoreFilter1k` | `222.9 us` | `219.3 us` | `0 B` | `0` |
+| `BenchPollSmallDir` | `839.2 us` | `846.3 us` | `5.1 KB` | `73` |
+
+`DiffSnapshots` 从 1k 到 10k 条目呈线性扩展（约 10.5x，主要分配来自 Lin 0.20.2 的 `Map.Keys()`）；`IgnoreFilter` 单次千项过滤零堆分配；`HashFileFnv1a64` 按 `min(knownSize + 1, 64 KiB)` 精确预分配读缓冲，8 文件目录轮询仅 `5.1 KB/op`。
+
+## 本地验证
+
+```bash
+lin fmt --check .
+lin check --deny-warnings .
+lin test --no-cache -v .
+lin test --no-cache --race -v .
+lin bench . --samples 5 --time 200ms
+```
+
+## 许可证
+
+Apache-2.0
