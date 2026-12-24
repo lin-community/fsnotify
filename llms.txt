@@ -1,0 +1,64 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_FS`]
+Pure Sans-IO core for `fsnotify`: path validation, ignore filtering, FNV-1a hashing,
+- `pub const FNV1A_64_OFFSET: U64` — FNV-1a 64-bit offset basis (`0xcbf29ce484222325`).
+- `pub const FNV1A_64_PRIME: U64` — FNV-1a 64-bit prime (`0x100000001b3`).
+- `pub fun Fnv1a64Init() -> U64` — Returns the initial FNV-1a 64-bit hash state.
+- `pub fun Fnv1a64Update(hash: U64, data: Slice[U8]) -> U64` — Updates a running FNV-1a 64-bit hash with `data`.
+- `pub fun Fnv1a64Bytes(data: Slice[U8]) -> U64` — Computes the FNV-1a 64-bit hash of `data` in a single pass.
+- `pub fun ValidatePathString(raw: String) -> Result[Unit,WatchError]` — Rejects empty paths, NUL bytes, ASCII control characters, and `..` traversal segments.
+- `pub fun ValidateEntryName(name: String) -> Result[Unit,WatchError]` — Validates an individual directory entry name against NUL, control bytes, and separators.
+- `pub fun NormalizeWatchPath(raw: String) -> Result[String,WatchError]` — Validates and lexically cleans a watch path via `std.path.Path.Clean`.
+- `pub fun IsPathUnderRoot(root: String, candidate: String) -> Bool` — Returns `true` if `candidate` equals `root` or lies strictly beneath `root`.
+- `pub struct IgnoreFilter { /* private fields */ }` — Precompiled basename ignore matcher using linear scan for tiny lists and `Set[String]` for larger lists.
+- `pub fun IgnoreFilter.New(ignoreNames: List[String]) -> IgnoreFilter` — Builds an `IgnoreFilter` copying `ignoreNames`.
+- `pub fun IgnoreFilter.IsIgnored(self, name: String) -> Bool` — Returns `true` if an entry basename matches an ignored name exactly.
+- `pub fun ShouldIgnoreName(name: String, ignoreNames: List[String]) -> Bool` — Returns `true` if `name` matches any entry in `ignoreNames`.
+- `pub fun CoalesceEvent(prev: EventKind, next: EventKind) -> Option[EventKind]` — Coalesces two consecutive events for the same path inside a debounce window.
+- `pub fun DiffSnapshots(prev: Map[String,FileSnapshot], next: Map[String,FileSnapshot]) -> List[WatchEvent]` — Computes the deterministic difference between two point-in-time filesystem snapshots.
+- `pub enum WatchErrorKind { InvalidPath NotFound SymlinkBlocked LimitExceeded Closed Io }` — Categorizes failures returned by path validation, scanning, and `Watcher` operations.
+- `pub fun WatchErrorKind.Eq(self, other: WatchErrorKind) -> Bool` — Returns `true` if both error kinds are identical.
+- `pub fun WatchErrorKind.ToString(self) -> String` — Returns the stable variant name for diagnostics.
+- `pub struct WatchError { pub kind: WatchErrorKind pub message: String }` — Structured error value returned by `fsnotify` APIs.
+- `pub fun WatchError.New(kind: WatchErrorKind, message: String) -> WatchError` — Constructs a new `WatchError` with the given kind and message.
+- `pub fun WatchError.Eq(self, other: WatchError) -> Bool` — Returns `true` if both errors have the same kind and message.
+- `pub fun WatchError.ToString(self) -> String` — Formats the error as `"<Kind>: <message>"`.
+- `pub fun HashFileFnv1a64(filePath: String, maxHashFileBytes: I64, knownSize: I64) -> Result[U64,WatchError]` — Streams `filePath` and computes its FNV-1a 64-bit hash.
+- `pub fun ScanRootInto(root: String, opts: WatchOptions, ignoreFilter: IgnoreFilter, out: Map[String,FileSnapshot], allowMissingRoot: Bool) -> Result[Unit,WatchError]` — Scans a single root path into `out`.
+- `pub fun ScanRoots(roots: List[String], opts: WatchOptions, ignoreFilter: IgnoreFilter) -> Result[Map[String,FileSnapshot],WatchError]` — Scans all `roots` into a fresh snapshot map using the given options and ignore filter.
+- `pub enum EventKind { Create Modify Remove Rename }` — Filesystem change event classification.
+- `pub fun EventKind.Eq(self, other: EventKind) -> Bool` — Returns `true` if both event kinds are identical.
+- `pub fun EventKind.ToString(self) -> String` — Returns the stable variant name for diagnostics.
+- `pub struct WatchEvent { pub path: String pub kind: EventKind pub isDir: Bool pub size: I64 pub contentHash: U64 }` — A single filesystem observation emitted by `DiffSnapshots`, `PollOnce`, or `Start`.
+- `pub fun WatchEvent.Eq(self, other: WatchEvent) -> Bool` — Returns `true` if all event fields are equal.
+- `pub fun WatchEvent.ToString(self) -> String` — Formats the event for logging and debugging.
+- `pub struct WatchLimits { pub maxWatches: I64 pub maxTrackedFiles: I64 pub maxDepth: I64 pub maxEventsQueue: I64 pub maxHashFileBytes: I64 }` — Pre-allocation and traversal safety budgets enforced by `Watcher`.
+- `pub fun WatchLimits.Default() -> WatchLimits` — Returns the default safety limits.
+- `pub struct WatchOptions { pub recursive: Bool pub pollIntervalMs: I64 pub debounceMs: I64 pub followSymlinks: Bool pub ignoreNames: List[String] pub limits: WatchLimits }` — Configuration for `Watcher.New`.
+- `pub fun WatchOptions.Default() -> WatchOptions` — Returns the default watch options.
+- `pub struct FileSnapshot { pub path: String pub isDir: Bool pub size: I64 pub contentHash: U64 }` — Point-in-time snapshot entry produced by directory scanning and consumed by `DiffSnapshots`.
+- `pub fun FileSnapshot.Eq(self, other: FileSnapshot) -> Bool` — Returns `true` if all snapshot fields match.
+- `pub fun ValidateLimits(limits: WatchLimits) -> Result[Unit,WatchError]` — Validates that all `WatchLimits` fields are within safe, non-negative bounds.
+- `pub fun ValidateOptions(opts: WatchOptions) -> Result[Unit,WatchError]` — Validates `WatchOptions` before constructing a `Watcher`.
+- `pub struct Watcher { /* private fields */ }` — Thread-safe polling filesystem watcher backed by a boxed state and sibling `Channel[Bool](1)` lock.
+- `pub fun Watcher.New(opts: WatchOptions) -> Result[Watcher,WatchError]` — Constructs a new `Watcher` with validated `opts`.
+- `pub fun Watcher.Add(self, root: String) -> Result[Unit,WatchError]` — Registers `root` for watching and captures its initial baseline snapshot.
+- `pub fun Watcher.Remove(self, root: String) -> Bool` — Stops watching `root` and removes its tracked snapshot entries.
+- `pub fun Watcher.PollOnce(self) -> Result[List[WatchEvent],WatchError]` — Performs one immediate scan across all watched roots and returns deterministic diff events.
+- `pub fun Watcher.Start(self) -> Result[Channel[WatchEvent],WatchError]` — Starts the background polling coroutine and returns the bounded event channel.
+- `pub fun Watcher.Close(self)` — Closes the watcher idempotently and waits for any background polling loop to exit.
+
