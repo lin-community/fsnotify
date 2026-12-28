@@ -44,7 +44,10 @@ fun TestValidatePathAndTraversal(t: ^testing.Test) {
 	}
 
 	// Rejected paths: empty, traversal, NUL, control chars
-	let badCases: List[String] = ["", "..", "../secret", "dir/../secret", "dir/..", "dir/sub\0bad", "dir/sub\nbad", "dir/\x01ctrl", "dir/\x7Fdel"]
+	let badCases: List[String] = [
+		"", "..", "../secret", "dir/../secret", "dir/..", "dir/sub\0bad", "dir/sub\nbad",
+		"dir/\x01ctrl", "dir/\x7Fdel",
+	]
 	var i: I64 = 0
 	for i < badCases.Len() {
 		match ValidatePathString(badCases[i]) {
@@ -92,7 +95,10 @@ fun TestIgnoreFilterSmallAndLarge(t: ^testing.Test) {
 	t.Assert(!ShouldIgnoreName("main.lin", [".git", ".lin", "node_modules"]))
 
 	// Large list (>8) exercises Set[String] fast path
-	let many: List[String] = [".git", ".lin", "node_modules", "target", "dist", "build", ".venv", "__pycache__", ".cache", "tmp"]
+	let many: List[String] = [
+		".git", ".lin", "node_modules", "target", "dist", "build", ".venv", "__pycache__", ".cache",
+		"tmp",
+	]
 	let large = IgnoreFilter.New(many)
 	t.Assert(large.useSet)
 	t.Assert(large.IsIgnored(".cache"))
@@ -289,9 +295,9 @@ fun TestDiffSnapshotsDifferentialAndStress10k(t: ^testing.Test) {
 		for i < 20 {
 			seed = seed * 6364136223846793005u64 + 1442695040888963407u64
 			let p = "/d/f" + i.ToString()
-			let inPrev = seed & 1u64 != 0u64
-			let inNext = seed & 2u64 != 0u64
-			let modFlag = seed & 4u64 != 0u64
+			let inPrev = (seed & 1u64) != 0u64
+			let inNext = (seed & 2u64) != 0u64
+			let modFlag = (seed & 4u64) != 0u64
 			if inPrev {
 				prev.Set(p, FileSnapshot{
 					path: p

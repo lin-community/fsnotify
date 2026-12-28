@@ -15,8 +15,12 @@ const HASH_CHUNK_BYTES: I64 = 65536
 /// Returns `.Err(.NotFound)` if the file vanished before/during open so directory
 /// scanners can skip transient races cleanly.
 pub fun HashFileFnv1a64(filePath: String, maxHashFileBytes: I64, knownSize: I64) -> U64 ! WatchError {
-	if knownSize > maxHashFileBytes { return .Ok(0u64) }
-	if knownSize == 0 && maxHashFileBytes == 0 { return .Ok(0u64) }
+	if knownSize > maxHashFileBytes {
+		return .Ok(0u64)
+	}
+	if knownSize == 0 && maxHashFileBytes == 0 {
+		return .Ok(0u64)
+	}
 	var f = match fs.File.Open(filePath) {
 		.Ok(handle) => handle
 		.Err(e) => {
@@ -28,25 +32,41 @@ pub fun HashFileFnv1a64(filePath: String, maxHashFileBytes: I64, knownSize: I64)
 	}
 	defer f.Close()
 
-	let initCap = if knownSize >= 0 && knownSize < HASH_CHUNK_BYTES - 1 { knownSize + 1 } else { HASH_CHUNK_BYTES }
+	let initCap = if knownSize >= 0 && knownSize < HASH_CHUNK_BYTES - 1 {
+		knownSize + 1
+	} else {
+		HASH_CHUNK_BYTES
+	}
 	let buf = List[U8].WithCapacity(initCap)
 	var h = Fnv1a64Init()
 	var totalRead: I64 = 0
 	for true {
 		buf.Clear()
 		let remaining = maxHashFileBytes - totalRead
-		if remaining < 0 { return .Ok(0u64) }
-		let want = if remaining + 1 < initCap { remaining + 1 } else { initCap }
+		if remaining < 0 {
+			return .Ok(0u64)
+		}
+		let want = if remaining + 1 < initCap {
+			remaining + 1
+		} else {
+			initCap
+		}
 		let n = match f.Read(buf, want) {
 			.Ok(count) => count
 			.Err(e) => {
-				if e.kind == .Interrupted { continue }
+				if e.kind == .Interrupted {
+					continue
+				}
 				return .Err(WatchError.New(.Io, "failed to read file for hashing: " + filePath + ": " + e.ToString()))
 			}
 		}
-		if n == 0 { break }
+		if n == 0 {
+			break
+		}
 		totalRead += n
-		if totalRead > maxHashFileBytes { return .Ok(0u64) }
+		if totalRead > maxHashFileBytes {
+			return .Ok(0u64)
+		}
 		h = Fnv1a64Update(h, buf.AsSlice())
 	}
 	.Ok(h)

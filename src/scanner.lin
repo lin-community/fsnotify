@@ -20,7 +20,11 @@ fun ScanSymlinkTarget(curPath: String, followSymlinks: Bool, visitedLinks: Set[S
 			return .Err(WatchError.New(.Io, "failed to read symlink: " + curPath + ": " + e.ToString()))
 		}
 	}
-	let resolved = if path.Path.New(target).IsAbs() { path.Path.New(target).Clean().AsString() } else { path.Path.New(curPath).Dir().Join(target).AsString() }
+	let resolved = if path.Path.New(target).IsAbs() {
+		path.Path.New(target).Clean().AsString()
+	} else {
+		path.Path.New(curPath).Dir().Join(target).AsString()
+	}
 	if visitedLinks.Has(resolved) {
 		return .Err(WatchError.New(.SymlinkBlocked, "symlink cycle detected: " + curPath))
 	}
@@ -38,7 +42,12 @@ fun ScanSymlinkTarget(curPath: String, followSymlinks: Bool, visitedLinks: Set[S
 	}
 }
 
-fun RecordFileEntry(out: Map[String, FileSnapshot], entryPath: String, meta: fs.Metadata, limits: WatchLimits) -> Unit ! WatchError {
+fun RecordFileEntry(
+	out: Map[String, FileSnapshot],
+	entryPath: String,
+	meta: fs.Metadata,
+	limits: WatchLimits,
+) -> Unit ! WatchError {
 	if !out.Has(entryPath) && out.Len() >= limits.maxTrackedFiles {
 		return .Err(WatchError.New(.LimitExceeded, "maxTrackedFiles exceeded: " + limits.maxTrackedFiles.ToString()))
 	}
@@ -54,7 +63,9 @@ fun RecordFileEntry(out: Map[String, FileSnapshot], entryPath: String, meta: fs.
 	let hash = match HashFileFnv1a64(entryPath, limits.maxHashFileBytes, meta.size) {
 		.Ok(h) => h
 		.Err(e) => {
-			if e.kind == .NotFound { return .Ok(.()) }
+			if e.kind == .NotFound {
+				return .Ok(.())
+			}
 			return .Err(e)
 		}
 	}
@@ -72,13 +83,21 @@ fun RecordFileEntry(out: Map[String, FileSnapshot], entryPath: String, meta: fs.
 /// When `allowMissingRoot` is `true` (used by `PollOnce`), a deleted root yields no entries
 /// so `DiffSnapshots` emits `.Remove` events for its previously tracked descendants.
 /// When `allowMissingRoot` is `false` (used by `Add`), a missing root returns `.NotFound`.
-pub fun ScanRootInto(root: String, opts: WatchOptions, ignoreFilter: IgnoreFilter, out: Map[String, FileSnapshot], allowMissingRoot: Bool) -> Unit ! WatchError {
+pub fun ScanRootInto(
+	root: String,
+	opts: WatchOptions,
+	ignoreFilter: IgnoreFilter,
+	out: Map[String, FileSnapshot],
+	allowMissingRoot: Bool,
+) -> Unit ! WatchError {
 	let visitedLinks = Set[String].New()
 	let rootMetaRaw = match fs.Lstat(root) {
 		.Ok(m) => m
 		.Err(e) => {
 			if e.kind == .NotFound {
-				if allowMissingRoot { return .Ok(.()) }
+				if allowMissingRoot {
+					return .Ok(.())
+				}
 				return .Err(WatchError.New(.NotFound, "watch root not found: " + root))
 			}
 			return .Err(WatchError.New(.Io, "failed to lstat watch root: " + root + ": " + e.ToString()))
@@ -97,7 +116,9 @@ pub fun ScanRootInto(root: String, opts: WatchOptions, ignoreFilter: IgnoreFilte
 		visitedLinks.Add(root)
 	}
 	try RecordFileEntry(out, root, rootMeta, opts.limits)
-	if !rootMeta.isDir { return .Ok(.()) }
+	if !rootMeta.isDir {
+		return .Ok(.())
+	}
 
 	let stack: List[ScanFrame] = [ScanFrame{ dirPath: root; depth: 0 }]
 	for stack.Len() > 0 {
@@ -108,7 +129,9 @@ pub fun ScanRootInto(root: String, opts: WatchOptions, ignoreFilter: IgnoreFilte
 		let entries = match fs.ListEntries(frame.dirPath) {
 			.Ok(list) => list
 			.Err(e) => {
-				if e.kind == .NotFound { continue }
+				if e.kind == .NotFound {
+					continue
+				}
 				return .Err(WatchError.New(.Io, "failed to list directory: " + frame.dirPath + ": " + e.ToString()))
 			}
 		}
@@ -117,8 +140,12 @@ pub fun ScanRootInto(root: String, opts: WatchOptions, ignoreFilter: IgnoreFilte
 		for i < entryCount {
 			let name = entries[i]
 			i += 1
-			if name == "." || name == ".." { continue }
-			if ignoreFilter.IsIgnored(name) { continue }
+			if name == "." || name == ".." {
+				continue
+			}
+			if ignoreFilter.IsIgnored(name) {
+				continue
+			}
 			try ValidateEntryName(name)
 			let childDepth = frame.depth + 1
 			if childDepth > opts.limits.maxDepth {
@@ -128,16 +155,22 @@ pub fun ScanRootInto(root: String, opts: WatchOptions, ignoreFilter: IgnoreFilte
 			let childMetaRaw = match fs.Lstat(childPath) {
 				.Ok(m) => m
 				.Err(e) => {
-					if e.kind == .NotFound { continue }
+					if e.kind == .NotFound {
+						continue
+					}
 					return .Err(WatchError.New(.Io, "failed to lstat entry: " + childPath + ": " + e.ToString()))
 				}
 			}
 			let childMeta = if childMetaRaw.isSymlink {
-				if !opts.followSymlinks { continue }
+				if !opts.followSymlinks {
+					continue
+				}
 				match ScanSymlinkTarget(childPath, true, visitedLinks) {
 					.Ok(m) => m
 					.Err(e) => {
-						if e.kind == .NotFound { continue }
+						if e.kind == .NotFound {
+							continue
+						}
 						return .Err(e)
 					}
 				}
@@ -154,7 +187,11 @@ pub fun ScanRootInto(root: String, opts: WatchOptions, ignoreFilter: IgnoreFilte
 }
 
 /// Scans all `roots` into a fresh snapshot map using the given options and ignore filter.
-pub fun ScanRoots(roots: List[String], opts: WatchOptions, ignoreFilter: IgnoreFilter) -> Map[String, FileSnapshot] ! WatchError {
+pub fun ScanRoots(
+	roots: List[String],
+	opts: WatchOptions,
+	ignoreFilter: IgnoreFilter,
+) -> Map[String, FileSnapshot] ! WatchError {
 	let out = Map[String, FileSnapshot].New()
 	let n = roots.Len()
 	var i: I64 = 0

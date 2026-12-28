@@ -11,7 +11,11 @@ fun BuildBenchSnapshot(count: I64, mutateEvery: I64, salt: I64) -> Map[String, F
 	var i: I64 = 0
 	for i < count {
 		let p = "/bench/dir/file-" + i.ToString() + ".txt"
-		let h = if mutateEvery > 0 && i % mutateEvery == 0 { (i + salt + 100000) as U64 } else { (i + 1) as U64 }
+		let h = if mutateEvery > 0 && i % mutateEvery == 0 {
+			(i + salt + 100000) as U64
+		} else {
+			(i + 1) as U64
+		}
 		m.Set(p, FileSnapshot{
 			path: p
 			isDir: false
@@ -28,11 +32,11 @@ fun BenchDiffSnapshots1k(b: ^testing.Bench) {
 	let prev = BuildBenchSnapshot(1000, 0, 0)
 	let next = BuildBenchSnapshot(1000, 20, 7)
 	let sink: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let evs = DiffSnapshots(prev, next)
 		sink[0] = sink[0] + evs.Len()
 		b.Keep(evs.Len())
-	})
+	}
 	b.Keep(sink[0])
 }
 
@@ -41,11 +45,11 @@ fun BenchDiffSnapshots10kNoChange(b: ^testing.Bench) {
 	let prev = BuildBenchSnapshot(10000, 0, 0)
 	let next = BuildBenchSnapshot(10000, 0, 0)
 	let sink: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let evs = DiffSnapshots(prev, next)
 		sink[0] = sink[0] + evs.Len()
 		b.Keep(evs.Len())
-	})
+	}
 	b.Keep(sink[0])
 }
 
@@ -67,7 +71,7 @@ fun BenchIgnoreFilter1k(b: ^testing.Bench) {
 	}
 	let filter = IgnoreFilter.New([".git", ".lin", "node_modules"])
 	let sink: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		var hits: I64 = 0
 		var j: I64 = 0
 		for j < names.Len() {
@@ -78,7 +82,7 @@ fun BenchIgnoreFilter1k(b: ^testing.Bench) {
 		}
 		sink[0] = sink[0] + hits
 		b.Keep(hits)
-	})
+	}
 	b.Keep(sink[0])
 }
 
@@ -102,7 +106,7 @@ fun BenchPollSmallDir(b: ^testing.Bench) {
 	defer w.Close()
 	_ = w.Add(dir)
 	let sink: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		match w.PollOnce() {
 			.Ok(evs) => {
 				sink[0] = sink[0] + 1
@@ -110,6 +114,6 @@ fun BenchPollSmallDir(b: ^testing.Bench) {
 			}
 			.Err(_) => b.Keep(-1)
 		}
-	})
+	}
 	b.Keep(sink[0])
 }

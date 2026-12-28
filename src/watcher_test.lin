@@ -41,7 +41,9 @@ fun FindEvent(events: List[WatchEvent], targetPath: String, kind: EventKind) -> 
 	var i: I64 = 0
 	for i < events.Len() {
 		let ev = events[i]
-		if ev.path == cleanTarget && ev.kind == kind { return true }
+		if ev.path == cleanTarget && ev.kind == kind {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -69,7 +71,10 @@ fun TestWatcherConcurrentRace(t: ^testing.Test) {
 			var iter: I64 = 0
 			for iter < 40 {
 				if id == 0 {
-					let p = path.Path.New(dir).Join("w0-" + (iter % 5).ToString() + ".txt").AsString()
+					let p = path.Path
+						.New(dir)
+						.Join("w0-" + (iter % 5).ToString() + ".txt")
+						.AsString()
 					_ = fs.WriteText(p, "val-" + iter.ToString())
 					okCount += 1
 				} else {

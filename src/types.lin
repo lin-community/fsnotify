@@ -54,13 +54,15 @@ pub struct WatchEvent {
 def WatchEvent: Eq, ToString {
 	/// Returns `true` if all event fields are equal.
 	pub fun Eq(self, other: WatchEvent) -> Bool {
-		self.path == other.path && self.kind == other.kind && self.isDir == other.isDir && self.size == other.size && self.contentHash == other.contentHash
+		self.path == other.path && self.kind == other.kind && self.isDir == other.isDir &&
+			self.size == other.size && self.contentHash == other.contentHash
 	}
 
 	/// Formats the event for logging and debugging.
 	pub fun ToString(self) -> String {
 		let tag = if self.isDir { "dir" } else { "file" }
-		self.kind.ToString() + " " + tag + " " + self.path + " size=" + self.size.ToString() + " hash=" + self.contentHash.ToString()
+		self.kind.ToString() + " " + tag + " " + self.path + " size=" + self.size.ToString() +
+			" hash=" + self.contentHash.ToString()
 	}
 }
 
@@ -112,7 +114,8 @@ pub struct FileSnapshot {
 def FileSnapshot: Eq {
 	/// Returns `true` if all snapshot fields match.
 	pub fun Eq(self, other: FileSnapshot) -> Bool {
-		self.path == other.path && self.isDir == other.isDir && self.size == other.size && self.contentHash == other.contentHash
+		self.path == other.path && self.isDir == other.isDir && self.size == other.size &&
+			self.contentHash == other.contentHash
 	}
 }
 

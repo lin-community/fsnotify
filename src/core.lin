@@ -64,7 +64,11 @@ pub fun ValidatePathString(raw: String) -> Unit ! WatchError {
 				return .Err(WatchError.New(.InvalidPath, "watch path contains control character"))
 			}
 		}
-		let isSep = if atEnd { false } else { IsPathSepByte(raw.ByteAt(i)) }
+		let isSep = if atEnd {
+			false
+		} else {
+			IsPathSepByte(raw.ByteAt(i))
+		}
 		if atEnd || isSep {
 			let segLen = i - segStart
 			if segLen == 2 && raw.ByteAt(segStart) == b'.' && raw.ByteAt(segStart + 1) == b'.' {
@@ -105,11 +109,19 @@ pub fun NormalizeWatchPath(raw: String) -> String ! WatchError {
 
 /// Returns `true` if `candidate` equals `root` or lies strictly beneath `root`.
 pub fun IsPathUnderRoot(root: String, candidate: String) -> Bool {
-	if candidate == root { return true }
+	if candidate == root {
+		return true
+	}
 	let rLen = root.Len()
-	if rLen == 0 || candidate.Len() <= rLen { return false }
-	if !candidate.StartsWith(root) { return false }
-	if root.ByteAt(rLen - 1) == b'/' { return true }
+	if rLen == 0 || candidate.Len() <= rLen {
+		return false
+	}
+	if !candidate.StartsWith(root) {
+		return false
+	}
+	if root.ByteAt(rLen - 1) == b'/' {
+		return true
+	}
 	candidate.ByteAt(rLen) == b'/'
 }
 
@@ -144,11 +156,15 @@ def IgnoreFilter {
 
 	/// Returns `true` if an entry basename matches an ignored name exactly.
 	pub fun IsIgnored(self, name: String) -> Bool {
-		if self.useSet { return self.large.Has(name) }
+		if self.useSet {
+			return self.large.Has(name)
+		}
 		let n = self.small.Len()
 		var i: I64 = 0
 		for i < n {
-			if self.small[i] == name { return true }
+			if self.small[i] == name {
+				return true
+			}
 			i += 1
 		}
 		false
@@ -160,7 +176,9 @@ pub fun ShouldIgnoreName(name: String, ignoreNames: List[String]) -> Bool {
 	let n = ignoreNames.Len()
 	var i: I64 = 0
 	for i < n {
-		if ignoreNames[i] == name { return true }
+		if ignoreNames[i] == name {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -200,12 +218,20 @@ fun ComparePathBytes(a: String, b: String) -> Ordering {
 	for i < minLen {
 		let ba = a.ByteAt(i)
 		let bb = b.ByteAt(i)
-		if ba < bb { return .Less }
-		if ba > bb { return .Greater }
+		if ba < bb {
+			return .Less
+		}
+		if ba > bb {
+			return .Greater
+		}
 		i += 1
 	}
-	if aLen < bLen { return .Less }
-	if aLen > bLen { return .Greater }
+	if aLen < bLen {
+		return .Less
+	}
+	if aLen > bLen {
+		return .Greater
+	}
 	.Equal
 }
 
@@ -228,7 +254,9 @@ fun EventLess(a: WatchEvent, b: WatchEvent) -> Bool {
 
 fun MergeSortEvents(var events: List[WatchEvent]) {
 	let n = events.Len()
-	if n <= 1 { return }
+	if n <= 1 {
+		return
+	}
 	let aux = List[WatchEvent].WithCapacity(n)
 	var i: I64 = 0
 	for i < n {
@@ -240,7 +268,11 @@ fun MergeSortEvents(var events: List[WatchEvent]) {
 		var left: I64 = 0
 		for left < n {
 			let mid = if left + width < n { left + width } else { n }
-			let right = if left + width * 2 < n { left + width * 2 } else { n }
+			let right = if left + width * 2 < n {
+				left + width * 2
+			} else {
+				n
+			}
 			var li = left
 			var ri = mid
 			var out = left
@@ -295,7 +327,8 @@ pub fun DiffSnapshots(prev: Map[String, FileSnapshot], next: Map[String, FileSna
 		}
 		match next.Get(p) {
 			.Some(newSnap) => {
-				if oldSnap.isDir != newSnap.isDir || oldSnap.size != newSnap.size || oldSnap.contentHash != newSnap.contentHash {
+				if oldSnap.isDir != newSnap.isDir || oldSnap.size != newSnap.size ||
+						oldSnap.contentHash != newSnap.contentHash {
 					events.Push(WatchEvent{
 						path: p
 						kind: .Modify
@@ -322,7 +355,9 @@ pub fun DiffSnapshots(prev: Map[String, FileSnapshot], next: Map[String, FileSna
 	for ni < nLen {
 		let p = nextKeys[ni]
 		ni += 1
-		if prev.Has(p) { continue }
+		if prev.Has(p) {
+			continue
+		}
 		match next.Get(p) {
 			.Some(newSnap) => {
 				events.Push(WatchEvent{

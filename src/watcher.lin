@@ -61,13 +61,20 @@ fun CloneOptions(opts: WatchOptions) -> WatchOptions {
 fun ContainsRoot(roots: List[String], target: String) -> Bool {
 	var i: I64 = 0
 	for i < roots.Len() {
-		if roots[i] == target { return true }
+		if roots[i] == target {
+			return true
+		}
 		i += 1
 	}
 	false
 }
 
-fun FlushExpiredPending(pending: Map[String, PendingEvent], ch: Channel[WatchEvent], nowNanos: I64, debounceNanos: I64) {
+fun FlushExpiredPending(
+	pending: Map[String, PendingEvent],
+	ch: Channel[WatchEvent],
+	nowNanos: I64,
+	debounceNanos: I64,
+) {
 	let keys = pending.Keys()
 	var i: I64 = 0
 	for i < keys.Len() {
@@ -112,13 +119,28 @@ fun MergePendingEvent(pending: Map[String, PendingEvent], ev: WatchEvent, nowNan
 	}
 }
 
-fun RunBackgroundLoop(w: Watcher, ch: Channel[WatchEvent], stopCh: Channel[Bool], doneCh: Channel[Bool], pollIntervalMs: I64, debounceMs: I64) {
+fun RunBackgroundLoop(
+	w: Watcher,
+	ch: Channel[WatchEvent],
+	stopCh: Channel[Bool],
+	doneCh: Channel[Bool],
+	pollIntervalMs: I64,
+	debounceMs: I64,
+) {
 	let pending = Map[String, PendingEvent].New()
-	let baseWaitMs = if pollIntervalMs <= 0 { 10 } else { pollIntervalMs }
+	let baseWaitMs = if pollIntervalMs <= 0 {
+		10
+	} else {
+		pollIntervalMs
+	}
 	let debounceNanos = debounceMs.SaturatingMul(1000000)
 
 	for true {
-		let waitMs = if debounceMs > 0 && pending.Len() > 0 && debounceMs < baseWaitMs { debounceMs } else { baseWaitMs }
+		let waitMs = if debounceMs > 0 && pending.Len() > 0 && debounceMs < baseWaitMs {
+			debounceMs
+		} else {
+			baseWaitMs
+		}
 		match stopCh.RecvTimeoutMs(waitMs) {
 			.Ok(_) => break
 			.Closed => break
@@ -143,7 +165,9 @@ fun RunBackgroundLoop(w: Watcher, ch: Channel[WatchEvent], stopCh: Channel[Bool]
 				}
 			}
 			.Err(e) => {
-				if e.kind == .Closed { break }
+				if e.kind == .Closed {
+					break
+				}
 			}
 		}
 		if debounceMs > 0 && pending.Len() > 0 {
@@ -371,7 +395,9 @@ def Watcher {
 		ReleaseLock(self.lock)
 
 		let selfCopy = self
-		_ = spawn { RunBackgroundLoop(selfCopy, ch, stopCh, doneCh, pollMs, debounceMs) }
+		_ = spawn {
+			RunBackgroundLoop(selfCopy, ch, stopCh, doneCh, pollMs, debounceMs)
+		}
 		.Ok(ch)
 	}
 
