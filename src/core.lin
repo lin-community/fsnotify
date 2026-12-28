@@ -315,16 +315,7 @@ fun MergeSortEvents(var events: List[WatchEvent]) {
 /// occurs when snapshots are identical.
 pub fun DiffSnapshots(prev: Map[String, FileSnapshot], next: Map[String, FileSnapshot]) -> List[WatchEvent] {
 	var events: List[WatchEvent] = []
-	let prevKeys = prev.Keys()
-	let pLen = prevKeys.Len()
-	var pi: I64 = 0
-	for pi < pLen {
-		let p = prevKeys[pi]
-		pi += 1
-		let oldSnap = match prev.Get(p) {
-			.Some(v) => v
-			.None => continue
-		}
+	for p, oldSnap in prev {
 		match next.Get(p) {
 			.Some(newSnap) => {
 				if oldSnap.isDir != newSnap.isDir || oldSnap.size != newSnap.size ||
@@ -349,26 +340,15 @@ pub fun DiffSnapshots(prev: Map[String, FileSnapshot], next: Map[String, FileSna
 			}
 		}
 	}
-	let nextKeys = next.Keys()
-	let nLen = nextKeys.Len()
-	var ni: I64 = 0
-	for ni < nLen {
-		let p = nextKeys[ni]
-		ni += 1
-		if prev.Has(p) {
-			continue
-		}
-		match next.Get(p) {
-			.Some(newSnap) => {
-				events.Push(WatchEvent{
-					path: p
-					kind: .Create
-					isDir: newSnap.isDir
-					size: newSnap.size
-					contentHash: newSnap.contentHash
-				})
-			}
-			.None => {}
+	for p, newSnap in next {
+		if !prev.Has(p) {
+			events.Push(WatchEvent{
+				path: p
+				kind: .Create
+				isDir: newSnap.isDir
+				size: newSnap.size
+				contentHash: newSnap.contentHash
+			})
 		}
 	}
 	if events.Len() > 1 {
