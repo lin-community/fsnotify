@@ -1,18 +1,23 @@
 # fsnotify
 
+English | [简体中文](README.zh-CN.md)
+
 Zero-dependency, pure-[Lin](https://github.com/linlang-dev/lin) cross-platform polling file watcher with streaming FNV-1a 64-bit content hashing, symlink protection, path-traversal defense, and a pure Sans-IO snapshot differ.
 
 ## Features
 
 - **100% `[pure]` & zero external dependencies**: no `std.ffi`, `@Extern`, `@Link`, `unsafe`, or external shell commands; consistent behavior across Linux, macOS, and Windows.
-- **Content-accurate change detection**: because `std.fs.Metadata` in Lin 0.20.2 does not expose `mtime`, regular files up to `WatchLimits.maxHashFileBytes` are fingerprinted with a streaming FNV-1a 64-bit `contentHash` (same-size edits are detected accurately). Larger files fall back to `size`-only comparison (`contentHash == 0`) to prevent OOM.
+- **Content-accurate change detection**: because `std.fs.Metadata` does not expose `mtime`, regular files up to `WatchLimits.maxHashFileBytes` are fingerprinted with a streaming FNV-1a 64-bit `contentHash` (same-size edits are detected accurately). Larger files fall back to `size`-only comparison (`contentHash == 0`) to prevent OOM.
+- **Event debouncing & hash-based rename correlation (`src/debouncer.lin`)**: `EventDebouncer` (`New`, `WithConfig`, `Push`, `PushBatch`, `FlushReady`, `FlushAll`, `NextDeadlineNanos`) coalesces burst events over bounded windows, while `CorrelateRenames` / `CorrelateRenamesDetailed` (`RenamedPair`) match remove+create pairs sharing identical content hashes.
+- **Gitignore-style filtering (`src/filter.lin`)**: `WatchFilter` (`FromPatterns`, `FromGitignore`, `AddRule`, `IsIgnored`, `FilterEvents`) and `GlobMatch` support wildcard and negation-aware ignore rules.
+- **Pluggable `WatchBackend` DIP layer (`src/backend.lin`, `src/backend_polling.lin`)**: `WatchBackend` trait with default `PollingBackend` and `FilteredEventPipeline` (`PollBackend`, `Ingest`, `FlushReady`, `FlushAll`).
 - **Sans-IO core**: `DiffSnapshots`, `ValidatePathString`, `ValidateEntryName`, `IgnoreFilter`, `CoalesceEvent`, and `Fnv1a64*` have zero filesystem, clock, or thread dependencies and compile cleanly on all targets (including `wasm32` and `js`).
 - **Defense in depth**: `fs.Lstat` blocks symlink roots by default (`followSymlinks: false`) and skips inner symlinks without following cycles; rejects empty paths, NUL bytes, ASCII control characters, and `..` traversal segments; strictly enforces `maxWatches`, `maxTrackedFiles`, `maxDepth`, `maxEventsQueue`, and `maxHashFileBytes`.
 - **Thread-safe `Watcher`**: boxed `^WatcherState` guarded by a sibling `Channel[Bool](1)` lock; filesystem IO runs outside the lock; `Start()` delivers events over a bounded `Channel[WatchEvent]` with optional `debounceMs` coalescing and `<500ms` shutdown on `Close()`.
 
 ## Requirements
 
-- Lin `>= 0.20.0` (tested on `0.20.2`)
+- Lin `>= 0.22.0`
 
 ## Quick Start
 
@@ -20,7 +25,7 @@ Add to `lin.toml`:
 
 ```toml
 [dependencies]
-fsnotify = { pkg = "lin-community/fsnotify", version = ">=0.1.0" }
+"lin-community/fsnotify" = "0.1.2"
 ```
 
 Deterministic polling with `PollOnce`:
@@ -86,6 +91,9 @@ pub fun WatchBackground(root: String) -> Unit ! fsnotify.WatchError {
 | `Fnv1a64Init` / `Fnv1a64Update` / `Fnv1a64Bytes` | Streaming `@NoGC` FNV-1a 64-bit hash helpers |
 | `ValidatePathString` / `ValidateEntryName` / `NormalizeWatchPath` | Strict path and traversal validation |
 | `CoalesceEvent(prev, next)` | Debounce window event coalescing |
+| `EventDebouncer` / `CorrelateRenames` / `CorrelateRenamesDetailed` / `RenamedPair` | Bounded time-window debouncer and content-hash rename pair correlation (`src/debouncer.lin`) |
+| `WatchFilter` / `GlobMatch` | `.gitignore`-style rule filtering (`FromPatterns`, `FromGitignore`, `IsIgnored`, `FilterEvents`) (`src/filter.lin`) |
+| `WatchBackend` / `PollingBackend` / `FilteredEventPipeline` / `PollBackend` | Pluggable watch backend DIP trait and filtered/debounced pipeline (`src/backend.lin`, `src/backend_polling.lin`) |
 
 ## Security & Limits
 
@@ -97,9 +105,9 @@ pub fun WatchBackground(root: String) -> Unit ! fsnotify.WatchError {
 ## Known Limitations
 
 - **Polling backend (no OS kernel push yet)**: Because this package is 100% pure Lin without FFI, detection uses periodic directory scanning and streaming FNV-1a 64-bit hashing rather than `inotify` / `kqueue` / `ReadDirectoryChangesW`.
-- **`EventKind.Rename`**: Without OS inode numbers or kernel cookies, snapshot diffs cannot unambiguously distinguish delete+create of identical content from a rename; `DiffSnapshots` therefore emits `.Remove` and `.Create`. `EventKind.Rename` is kept in the enum for forward compatibility with future native backends.
+- **`EventKind.Rename`**: `DiffSnapshots` emits `.Remove` and `.Create` for raw snapshot diffs; pass events through `CorrelateRenames` / `CorrelateRenamesDetailed` or `EventDebouncer` (with `correlateRenames: true`) to pair matching content hashes into rename events.
 - **Files larger than `maxHashFileBytes`**: Same-size content edits to files exceeding `maxHashFileBytes` (default 16 MiB) are not detected; size changes still trigger `.Modify`.
-- **Ignored directory matching**: `ignoreNames` matches exact entry basenames only (not globs or `.gitignore` syntax).
+- **Ignored directory matching**: `Watcher`'s built-in `ignoreNames` matches exact entry basenames; use `WatchFilter` (`FromGitignore` / `FromPatterns`) and `FilteredEventPipeline` for glob and `.gitignore`-style matching.
 
 ## Performance Baselines
 
@@ -112,7 +120,7 @@ Measured with `lin bench . --samples 5 --time 200ms` (`Lin 0.20.2`, `aarch64-mac
 | `BenchIgnoreFilter1k` | `222.9 us` | `219.3 us` | `0 B` | `0` |
 | `BenchPollSmallDir` | `839.2 us` | `846.3 us` | `5.1 KB` | `73` |
 
-`DiffSnapshots` scales linearly (~10.5x from 1k to 10k entries, dominated by `Map.Keys()` snapshot enumeration in Lin 0.20.2), `IgnoreFilter` performs zero heap allocations per lookup pass, and `HashFileFnv1a64` sizes its read buffer to `min(knownSize + 1, 64 KiB)` to keep small-file polling compact (`5.1 KB/op` across 8 files).
+`DiffSnapshots` scaled linearly in that `Lin 0.20.2` baseline (~10.5x from 1k to 10k entries, previously dominated by `Map.Keys()` snapshot enumeration; later commits iterate `Snapshot` maps directly to avoid `Keys()` allocations), `IgnoreFilter` performs zero heap allocations per lookup pass, and `HashFileFnv1a64` sizes its read buffer to `min(knownSize + 1, 64 KiB)` to keep small-file polling compact (`5.1 KB/op` across 8 files).
 
 ## Verification
 

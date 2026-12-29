@@ -1,18 +1,23 @@
 # fsnotify
 
+[English](README.md) | 简体中文
+
 零依赖、纯 [Lin](https://github.com/linlang-dev/lin) 跨平台文件监听库，提供流式 FNV-1a 64 位内容哈希、符号链接防护、路径穿越拦截与纯 Sans-IO 快照差分核。
 
 ## 特性
 
 - **100% `[pure]` 零外部依赖**：不含 `std.ffi`、`@Extern`、`@Link`、`unsafe` 或外部子进程，在 Linux、macOS 与 Windows 上行为完全一致。
-- **内容级变更检测**：由于 Lin 0.20.2 的 `std.fs.Metadata` 暂不包含 `mtime` 字段，本库对不超过 `WatchLimits.maxHashFileBytes` 的文件执行流式 FNV-1a 64 位哈希（可精确检测**等长内容修改**）；超过上限的大文件自动退回仅比较 `size`（`contentHash == 0`），防止 OOM。
+- **内容级变更检测**：由于 `std.fs.Metadata` 暂不包含 `mtime` 字段，本库对不超过 `WatchLimits.maxHashFileBytes` 的文件执行流式 FNV-1a 64 位哈希（可精确检测**等长内容修改**）；超过上限的大文件自动退回仅比较 `size`（`contentHash == 0`），防止 OOM。
+- **事件防抖与基于哈希的重命名关联（`src/debouncer.lin`）**：`EventDebouncer`（`New`、`WithConfig`、`Push`、`PushBatch`、`FlushReady`、`FlushAll`、`NextDeadlineNanos`）支持有界时间窗事件合并；`CorrelateRenames` / `CorrelateRenamesDetailed`（`RenamedPair`）按相同内容哈希匹配删除+新建对。
+- **`.gitignore` 风格过滤（`src/filter.lin`）**：`WatchFilter`（`FromPatterns`、`FromGitignore`、`AddRule`、`IsIgnored`、`FilterEvents`）与 `GlobMatch` 支持通配符与忽略规则。
+- **可插拔 `WatchBackend` DIP 抽象（`src/backend.lin`、`src/backend_polling.lin`）**：定义 `WatchBackend` trait，并提供默认轮询实现 `PollingBackend` 与组合管线 `FilteredEventPipeline`（`PollBackend`、`Ingest`、`FlushReady`、`FlushAll`）。
 - **Sans-IO 纯核心**：`DiffSnapshots`、`ValidatePathString`、`ValidateEntryName`、`IgnoreFilter`、`CoalesceEvent` 与 `Fnv1a64*` 不依赖文件系统、时钟或线程，可直接在 `wasm32` / `js` 等全部目标上编译。
 - **默认安全防护**：使用 `fs.Lstat`，默认 `followSymlinks: false` 拒绝符号链接根目录并跳过内部符号链接防环；拒绝空路径、NUL 字节、ASCII 控制字符与 `..` 路径穿越段；严格执行 `maxWatches`、`maxTrackedFiles`、`maxDepth`、`maxEventsQueue` 与 `maxHashFileBytes`。
 - **并发安全 `Watcher`**：内部采用堆箱 `^WatcherState` 与同级 `Channel[Bool](1)` 锁，文件扫描与哈希计算均在锁外执行；`Start()` 通过有界 `Channel[WatchEvent]` 推送事件，支持 `debounceMs` 合并与 `Close()` `<500ms` 干净停机。
 
 ## 环境要求
 
-- Lin `>= 0.20.0`（已在 `0.20.2` 验证）
+- Lin `>= 0.22.0`
 
 ## 快速上手
 
@@ -20,7 +25,7 @@
 
 ```toml
 [dependencies]
-fsnotify = { pkg = "lin-community/fsnotify", version = ">=0.1.0" }
+"lin-community/fsnotify" = "0.1.2"
 ```
 
 使用 `PollOnce` 进行确定性轮询：
@@ -86,6 +91,9 @@ pub fun WatchBackground(root: String) -> Unit ! fsnotify.WatchError {
 | `Fnv1a64Init` / `Fnv1a64Update` / `Fnv1a64Bytes` | 流式 `@NoGC` FNV-1a 64 位哈希函数 |
 | `ValidatePathString` / `ValidateEntryName` / `NormalizeWatchPath` | 严格路径与穿越校验 |
 | `CoalesceEvent(prev, next)` | 防抖窗口事件合并 |
+| `EventDebouncer` / `CorrelateRenames` / `CorrelateRenamesDetailed` / `RenamedPair` | 有界时间窗防抖与基于内容哈希的重命名配对（`src/debouncer.lin`） |
+| `WatchFilter` / `GlobMatch` | `.gitignore` 风格规则过滤（`FromPatterns`、`FromGitignore`、`IsIgnored`、`FilterEvents`）（`src/filter.lin`） |
+| `WatchBackend` / `PollingBackend` / `FilteredEventPipeline` / `PollBackend` | 可插拔监听后端 DIP trait 与过滤/防抖管线（`src/backend.lin`、`src/backend_polling.lin`） |
 
 ## 安全与资源预算
 
@@ -97,9 +105,9 @@ pub fun WatchBackground(root: String) -> Unit ! fsnotify.WatchError {
 ## 已知限制（Known Limitations）
 
 - **纯轮询实现（无内核事件推送）**：为保持 100% 纯 Lin 零 FFI 跨平台可用，当前基于周期性目录扫描与流式 FNV-1a 哈希实现，而非 `inotify` / `kqueue` / `ReadDirectoryChangesW`。
-- **`EventKind.Rename`**：由于无操作系统 inode 与内核重命名配对信息，纯快照差分无法可靠区分「删除并新建同内容文件」与「重命名」，因此 `DiffSnapshots` 会发出 `.Remove` 与 `.Create`；枚举保留 `Rename` 以便未来原生后端平滑扩展。
+- **`EventKind.Rename`**：原始 `DiffSnapshots` 会发出 `.Remove` 与 `.Create`；可配合 `CorrelateRenames` / `CorrelateRenamesDetailed` 或启用 `correlateRenames: true` 的 `EventDebouncer` 按内容哈希关联为重命名事件。
 - **超大文件**：大于 `maxHashFileBytes`（默认 16 MiB）的文件仅通过 `size` 变更触发 `.Modify`，不检测等长原地修改。
-- **忽略规则**：`ignoreNames` 仅支持目录/文件名精确匹配，不支持通配符或 `.gitignore` 语法。
+- **忽略规则**：`Watcher` 内置 `ignoreNames` 仅精确匹配文件名；如需通配符或 `.gitignore` 语法，请使用 `WatchFilter`（`FromGitignore` / `FromPatterns`）与 `FilteredEventPipeline`。
 
 ## 性能基线（Performance Baselines）
 
@@ -112,7 +120,7 @@ pub fun WatchBackground(root: String) -> Unit ! fsnotify.WatchError {
 | `BenchIgnoreFilter1k` | `222.9 us` | `219.3 us` | `0 B` | `0` |
 | `BenchPollSmallDir` | `839.2 us` | `846.3 us` | `5.1 KB` | `73` |
 
-`DiffSnapshots` 从 1k 到 10k 条目呈线性扩展（约 10.5x，主要分配来自 Lin 0.20.2 的 `Map.Keys()`）；`IgnoreFilter` 单次千项过滤零堆分配；`HashFileFnv1a64` 按 `min(knownSize + 1, 64 KiB)` 精确预分配读缓冲，8 文件目录轮询仅 `5.1 KB/op`。
+上述 `Lin 0.20.2` 历史基线中，`DiffSnapshots` 从 1k 到 10k 条目呈线性扩展（约 10.5x，当时主要分配来自 `Map.Keys()`；后续提交已改为直接遍历 `Snapshot` 映射消除 `Keys()` 分配）；`IgnoreFilter` 单次千项过滤零堆分配；`HashFileFnv1a64` 按 `min(knownSize + 1, 64 KiB)` 精确预分配读缓冲，8 文件目录轮询仅 `5.1 KB/op`。
 
 ## 本地验证
 
