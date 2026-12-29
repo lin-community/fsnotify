@@ -1,0 +1,255 @@
+//! Pure Sans-IO event debouncer, coalescer, and content-hash rename correlator.
+
+import core.math
+
+/// Paired rename metadata discovered by matching same-tick `Remove` and `Create` events.
+pub struct RenamedPair {
+	pub fromPath: String
+	pub toPath: String
+	pub isDir: Bool
+	pub size: I64
+	pub contentHash: U64
+}
+
+/// Correlates same-tick `Remove` + `Create` file events sharing non-zero `size` and `contentHash`
+/// into `EventKind.Rename` events (with `fromPath` populated).
+///
+/// Empty files (`size == 0`) and unhashed files (`contentHash == 0`) are never correlated
+/// to avoid false positives.
+pub fun CorrelateRenamesDetailed(events: List[WatchEvent]) -> struct(List[WatchEvent], List[RenamedPair]) {
+	let n = events.Len()
+	if n < 2 {
+		return .(events, [])
+	}
+	let consumed = List[Bool].WithCapacity(n)
+	var ci: I64 = 0
+	for ci < n {
+		consumed.Push(false)
+		ci += 1
+	}
+
+	let out: List[WatchEvent] = []
+	let pairs: List[RenamedPair] = []
+
+	// Match each eligible Remove event with the first unmatched Create sharing (size, contentHash).
+	var i: I64 = 0
+	for i < n {
+		let rem = events[i]
+		if !consumed[i] && rem.kind == .Remove && !rem.isDir && rem.size > 0 && rem.contentHash != 0u64 {
+			var j: I64 = 0
+			for j < n {
+				let cre = events[j]
+				if !consumed[j] && cre.kind == .Create && !cre.isDir && cre.size == rem.size &&
+						cre.contentHash == rem.contentHash && cre.path != rem.path {
+					consumed[i] = true
+					consumed[j] = true
+					pairs.Push(RenamedPair{
+						fromPath: rem.path
+						toPath: cre.path
+						isDir: false
+						size: cre.size
+						contentHash: cre.contentHash
+					})
+					out.Push(WatchEvent{
+						path: cre.path
+						kind: .Rename
+						isDir: false
+						size: cre.size
+						contentHash: cre.contentHash
+						fromPath: rem.path
+					})
+					break
+				}
+				j += 1
+			}
+		}
+		i += 1
+	}
+
+	i = 0
+	for i < n {
+		if !consumed[i] {
+			out.Push(events[i])
+		}
+		i += 1
+	}
+	var sorted = out
+	if sorted.Len() > 1 {
+		MergeSortEvents(var sorted)
+	}
+	.(sorted, pairs)
+}
+
+/// Correlates matching `Remove` + `Create` pairs into `EventKind.Rename` events.
+pub fun CorrelateRenames(events: List[WatchEvent]) -> List[WatchEvent] {
+	CorrelateRenamesDetailed(events).0
+}
+
+struct DebouncedEntry {
+	event: WatchEvent
+	firstSeenNanos: I64
+	lastSeenNanos: I64
+}
+
+/// Deterministic Sans-IO event debouncer & coalescer.
+/// Callers pass monotonic timestamps (`nowNanos`) explicitly so behavior is testable on all targets.
+pub struct EventDebouncer {
+	windowNanos: I64
+	maxPending: I64
+	pending: Map[String, DebouncedEntry]
+	correlateRenames: Bool
+}
+
+def EventDebouncer {
+	/// Creates a debouncer with a millisecond window and default 8192 pending-entry cap.
+	pub fun New(windowMs: I64) -> EventDebouncer {
+		let w = if windowMs > 0 {
+			windowMs.SaturatingMul(1000000)
+		} else {
+			0
+		}
+		EventDebouncer{
+			windowNanos: w
+			maxPending: 8192
+			pending: Map[String, DebouncedEntry].New()
+			correlateRenames: true
+		}
+	}
+
+	/// Creates a debouncer configured with exact nanoseconds, pending cap, and rename correlation toggle.
+	pub fun WithConfig(windowNanos: I64, maxPending: I64, correlateRenames: Bool) -> EventDebouncer {
+		let w = if windowNanos > 0 { windowNanos } else { 0 }
+		let cap = if maxPending > 0 { maxPending } else { 8192 }
+		EventDebouncer{
+			windowNanos: w
+			maxPending: cap
+			pending: Map[String, DebouncedEntry].New()
+			correlateRenames: correlateRenames
+		}
+	}
+
+	pub fun PendingCount(self) -> I64 {
+		self.pending.Len()
+	}
+
+	pub fun Clear(var self) {
+		self.pending.Clear()
+	}
+
+	/// Returns the earliest timestamp (`lastSeenNanos + windowNanos`) when a pending event matures.
+	pub fun NextDeadlineNanos(self) -> ?I64 {
+		if self.pending.Len() == 0 {
+			return .None
+		}
+		var earliest: I64 = 0
+		var has = false
+		for _, entry in self.pending {
+			let d = entry.lastSeenNanos.SaturatingAdd(self.windowNanos)
+			if !has || d < earliest {
+				earliest = d
+				has = true
+			}
+		}
+		if has { .Some(earliest) } else { .None }
+	}
+
+	/// Ingests one event at `nowNanos`, coalescing consecutive transitions for the same path.
+	/// Returns `false` if dropped due to `maxPending` cap.
+	pub fun Push(var self, ev: WatchEvent, nowNanos: I64) -> Bool {
+		match self.pending.Get(ev.path) {
+			.Some(prev) => {
+				match CoalesceEvent(prev.event.kind, ev.kind) {
+					.Some(mergedKind) => {
+						self.pending.Set(ev.path, DebouncedEntry{
+							event: WatchEvent{
+								path: ev.path
+								kind: mergedKind
+								isDir: ev.isDir
+								size: ev.size
+								contentHash: ev.contentHash
+								fromPath: ev.fromPath
+							}
+							firstSeenNanos: prev.firstSeenNanos
+							lastSeenNanos: nowNanos
+						})
+					}
+					.None => {
+						// Create followed by Remove cancels out cleanly.
+						_ = self.pending.Delete(ev.path)
+					}
+				}
+				true
+			}
+			.None => {
+				if self.pending.Len() >= self.maxPending {
+					return false
+				}
+				self.pending.Set(
+					ev.path,
+					DebouncedEntry{ event: ev; firstSeenNanos: nowNanos; lastSeenNanos: nowNanos },
+				)
+				true
+			}
+		}
+	}
+
+	/// Ingests a batch of events sharing timestamp `nowNanos`.
+	pub fun PushBatch(var self, events: List[WatchEvent], nowNanos: I64) {
+		var i: I64 = 0
+		for i < events.Len() {
+			_ = self.Push(events[i], nowNanos)
+			i += 1
+		}
+	}
+
+	/// Flushes all pending events whose debounce window has elapsed by `nowNanos`,
+	/// sorted deterministically and optionally correlated into `Rename` events.
+	pub fun FlushReady(var self, nowNanos: I64) -> List[WatchEvent] {
+		let matured: List[WatchEvent] = []
+		let keysToDelete: List[String] = []
+		for k, entry in self.pending {
+			if nowNanos.SaturatingSub(entry.lastSeenNanos) >= self.windowNanos {
+				matured.Push(entry.event)
+				keysToDelete.Push(k)
+			}
+		}
+		var di: I64 = 0
+		for di < keysToDelete.Len() {
+			_ = self.pending.Delete(keysToDelete[di])
+			di += 1
+		}
+		if matured.Len() == 0 {
+			return matured
+		}
+		var out = if self.correlateRenames {
+			CorrelateRenames(matured)
+		} else {
+			matured
+		}
+		if out.Len() > 1 {
+			MergeSortEvents(var out)
+		}
+		out
+	}
+
+	/// Flushes every pending event immediately regardless of `windowNanos`.
+	pub fun FlushAll(var self) -> List[WatchEvent] {
+		let all: List[WatchEvent] = []
+		for _, entry in self.pending {
+			all.Push(entry.event)
+		}
+		self.pending.Clear()
+		if all.Len() == 0 {
+			return all
+		}
+		var out = if self.correlateRenames {
+			CorrelateRenames(all)
+		} else {
+			all
+		}
+		if out.Len() > 1 {
+			MergeSortEvents(var out)
+		}
+		out
+	}
+}

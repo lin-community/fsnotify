@@ -1,0 +1,52 @@
+//! Dependency-inversion `WatchBackend` trait and pure Sans-IO `FilteredEventPipeline`.
+//! Allows optional native OS backends (kqueue/inotify/ReadDirectoryChangesW) to plug in
+//! without polluting this pure-Lin package with FFI.
+
+/// Pluggable filesystem notification backend seam (DIP trait).
+pub trait WatchBackend {
+	fun Name(self) -> String
+	fun AddWatch(var self, path: String, recursive: Bool) -> Unit ! WatchError
+	fun RemoveWatch(var self, path: String) -> Bool
+	fun PollEvents(var self) -> List[WatchEvent] ! WatchError
+	fun Close(var self)
+}
+
+/// Cohesive Sans-IO pipeline combining `WatchFilter` + `EventDebouncer` + rename correlation.
+pub struct FilteredEventPipeline {
+	pub filter: WatchFilter
+	pub debouncer: EventDebouncer
+}
+
+def FilteredEventPipeline {
+	pub fun New(filter: WatchFilter, windowMs: I64) -> FilteredEventPipeline {
+		FilteredEventPipeline{ filter: filter; debouncer: EventDebouncer.New(windowMs) }
+	}
+
+	/// Filters raw events, feeds retained entries into the debouncer at `nowNanos`,
+	/// and returns any events whose debounce window has already elapsed.
+	pub fun Ingest(var self, rawEvents: List[WatchEvent], nowNanos: I64) -> List[WatchEvent] {
+		let kept = self.filter.FilterEvents(rawEvents)
+		self.debouncer.PushBatch(kept, nowNanos)
+		self.debouncer.FlushReady(nowNanos)
+	}
+
+	/// Flushes matured debounced events as of `nowNanos`.
+	pub fun FlushReady(var self, nowNanos: I64) -> List[WatchEvent] {
+		self.debouncer.FlushReady(nowNanos)
+	}
+
+	/// Flushes all pending debounced events immediately.
+	pub fun FlushAll(var self) -> List[WatchEvent] {
+		self.debouncer.FlushAll()
+	}
+
+	/// Polls any `WatchBackend` implementation and runs its events through the pipeline.
+	pub fun PollBackend[B](
+		var self,
+		var backend: B,
+		nowNanos: I64,
+	) -> List[WatchEvent] ! WatchError where B: WatchBackend {
+		let raw = try backend.PollEvents()
+		.Ok(self.Ingest(raw, nowNanos))
+	}
+}

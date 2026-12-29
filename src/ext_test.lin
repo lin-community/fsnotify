@@ -1,0 +1,285 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestEventDebouncerCoalesceAndCancel(t: ^testing.Test) {
+	var db = EventDebouncer.New(50) // 50 ms = 50_000_000 ns
+	let evCreate = WatchEvent{
+		path: "a.txt"
+		kind: .Create
+		isDir: false
+		size: 10
+		contentHash: 111u64
+	}
+	let evMod = WatchEvent{
+		path: "a.txt"
+		kind: .Modify
+		isDir: false
+		size: 20
+		contentHash: 222u64
+	}
+	let evRem = WatchEvent{
+		path: "a.txt"
+		kind: .Remove
+		isDir: false
+		size: 20
+		contentHash: 222u64
+	}
+
+	// Create + Modify stays Create with latest size/hash; not ready before 50ms.
+	t.Assert(db.Push(evCreate, 10000000), "push create")
+	t.Assert(db.Push(evMod, 20000000), "push modify")
+	t.Assert(db.PendingCount() == 1, "1 coalesced entry")
+	t.Assert(db.FlushReady(69999999).Len() == 0, "not matured yet")
+	let ready = db.FlushReady(70000000)
+	t.Assert(ready.Len() == 1, "matured at 50ms")
+	t.Assert(ready[0].kind == .Create && ready[0].size == 20 && ready[0].contentHash == 222u64, "merged Create")
+
+	// Transient Create + Remove cancels out completely!
+	let evTmp1 = WatchEvent{
+		path: "tmp.swp"
+		kind: .Create
+		isDir: false
+		size: 5
+		contentHash: 9u64
+	}
+	let evTmp2 = WatchEvent{
+		path: "tmp.swp"
+		kind: .Remove
+		isDir: false
+		size: 5
+		contentHash: 9u64
+	}
+	_ = db.Push(evTmp1, 100)
+	_ = db.Push(evTmp2, 200)
+	t.Assert(db.PendingCount() == 0, "transient create+remove canceled")
+
+	// Modify + Remove becomes Remove.
+	_ = db.Push(evMod, 100)
+	_ = db.Push(evRem, 200)
+	let out2 = db.FlushAll()
+	t.Assert(out2.Len() == 1 && out2[0].kind == .Remove, "modify+remove -> remove")
+
+	// Respects maxPending anti-DoS cap.
+	var tiny = EventDebouncer.WithConfig(1000, 1, false)
+	t.Assert(tiny.Push(evCreate, 0), "first fits")
+	t.Assert(
+		!tiny.Push(
+			WatchEvent{
+				path: "b.txt"
+				kind: .Create
+				isDir: false
+				size: 1
+				contentHash: 1u64
+			},
+			0,
+		),
+		"cap enforced",
+	)
+}
+
+@Test
+fun TestWatchFilterGlobAndGitignoreRules(t: ^testing.Test) {
+	// GlobMatch unit checks.
+	t.Assert(GlobMatch("*.lin", "main.lin"), "*.lin matches main.lin")
+	t.Assert(!GlobMatch("*.lin", "src/main.lin"), "* does not cross /")
+	t.Assert(GlobMatch("src/**/*.lin", "src/main.lin"), "**/ matches zero dirs")
+	t.Assert(GlobMatch("src/**/*.lin", "src/a/b/main.lin"), "**/ matches nested dirs")
+	t.Assert(GlobMatch("file?.txt", "file1.txt"), "? matches single char")
+	t.Assert(!GlobMatch("file?.txt", "file/.txt"), "? does not match /")
+	t.Assert(GlobMatch("a****b****c", "axxxbyyyc"), "repeated stars safe")
+
+	// Gitignore-style filter with negation, dir-only, anchored, comments.
+	let rules = """
+		# build artifacts
+		*.log
+		!important.log
+		build/
+		/root_only.txt
+		src/**/temp_*.tmp
+
+		"""
+	let filter = WatchFilter.FromGitignore(rules)
+	t.Assert(filter.IsIgnored("debug.log", false), "debug.log ignored")
+	t.Assert(filter.IsIgnored("sub/error.log", false), "nested *.log ignored")
+	t.Assert(!filter.IsIgnored("important.log", false), "!important.log un-ignored")
+	t.Assert(filter.IsIgnored("build/out.o", false), "child of build/ ignored")
+	t.Assert(filter.IsIgnored("root_only.txt", false), "anchored root file ignored")
+	t.Assert(!filter.IsIgnored("sub/root_only.txt", false), "anchored rule skips nested path")
+	t.Assert(filter.IsIgnored("src/a/b/temp_1.tmp", false), "globstar temp file ignored")
+	t.Assert(!filter.IsIgnored("src/a/b/keep.lin", false), "normal source retained")
+
+	let kept = filter.FilterEvents([
+		WatchEvent{
+			path: "debug.log"
+			kind: .Modify
+			isDir: false
+			size: 1
+			contentHash: 1u64
+		},
+		WatchEvent{
+			path: "important.log"
+			kind: .Modify
+			isDir: false
+			size: 2
+			contentHash: 2u64
+		},
+		WatchEvent{
+			path: "src/main.lin"
+			kind: .Modify
+			isDir: false
+			size: 3
+			contentHash: 3u64
+		},
+	])
+	t.Assert(kept.Len() == 2, "FilterEvents kept 2")
+	t.Assert(kept[0].path == "important.log", "negated log retained")
+	t.Assert(kept[1].path == "src/main.lin", "source retained")
+}
+
+@Test
+fun TestRenameCorrelationByContentHash(t: ^testing.Test) {
+	let h = Fnv1a64Bytes(b"renamed payload bytes")
+	let events: List[WatchEvent] = [
+		WatchEvent{
+			path: "old.txt"
+			kind: .Remove
+			isDir: false
+			size: 21
+			contentHash: h
+		},
+		WatchEvent{
+			path: "new.txt"
+			kind: .Create
+			isDir: false
+			size: 21
+			contentHash: h
+		},
+		WatchEvent{
+			path: "empty_a.txt"
+			kind: .Remove
+			isDir: false
+			size: 0
+			contentHash: FNV1A_64_OFFSET
+		},
+		WatchEvent{
+			path: "empty_b.txt"
+			kind: .Create
+			isDir: false
+			size: 0
+			contentHash: FNV1A_64_OFFSET
+		},
+		WatchEvent{
+			path: "x.txt"
+			kind: .Remove
+			isDir: false
+			size: 10
+			contentHash: 123u64
+		},
+		WatchEvent{
+			path: "y.txt"
+			kind: .Create
+			isDir: false
+			size: 10
+			contentHash: 456u64
+		},
+	]
+	let res = CorrelateRenamesDetailed(events)
+	t.Assert(res.1.Len() == 1, "exactly 1 rename correlated")
+	t.Assert(res.1[0].fromPath == "old.txt" && res.1[0].toPath == "new.txt", "rename pair exact")
+	t.Assert(res.0.Len() == 5, "1 rename + 4 uncorrelated events")
+	var sawRename = false
+	var i: I64 = 0
+	for i < res.0.Len() {
+		if res.0[i].kind == .Rename {
+			sawRename = true
+			t.Assert(res.0[i].fromPath == "old.txt" && res.0[i].path == "new.txt", "Rename WatchEvent fields")
+		}
+		i += 1
+	}
+	t.Assert(sawRename, "Rename event present")
+}
+
+struct MockWatchBackend {
+	queued: List[WatchEvent]
+	watches: List[String]
+	closed: Bool
+}
+
+def MockWatchBackend: WatchBackend {
+	pub fun Name(self) -> String {
+		"mock"
+	}
+
+	pub fun AddWatch(var self, path: String, recursive: Bool) -> Unit ! WatchError {
+		_ = recursive
+		self.watches.Push(path)
+		.Ok(.())
+	}
+
+	pub fun RemoveWatch(var self, path: String) -> Bool {
+		_ = path
+		true
+	}
+
+	pub fun PollEvents(var self) -> List[WatchEvent] ! WatchError {
+		let out = self.queued
+		self.queued = []
+		.Ok(out)
+	}
+
+	pub fun Close(var self) {
+		self.closed = true
+	}
+}
+
+@Test
+fun TestWatchBackendDipAndFilteredPipeline(t: ^testing.Test) {
+	let h = Fnv1a64Bytes(b"moved module content")
+	var mock = MockWatchBackend{
+		queued: [
+			WatchEvent{
+				path: "ignored.log"
+				kind: .Modify
+				isDir: false
+				size: 5
+				contentHash: 1u64
+			},
+			WatchEvent{
+				path: "src/a.lin"
+				kind: .Remove
+				isDir: false
+				size: 20
+				contentHash: h
+			},
+			WatchEvent{
+				path: "src/b.lin"
+				kind: .Create
+				isDir: false
+				size: 20
+				contentHash: h
+			},
+		]
+		watches: []
+		closed: false
+	}
+	_ = t.AssertOk(mock.AddWatch("src", true))
+	var pipe = FilteredEventPipeline.New(WatchFilter.FromPatterns(["*.log"]), 50)
+	let immediate = match pipe.PollBackend(var mock, 10000000) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("PollBackend failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(immediate.Len() == 0, "debouncer holds events during window")
+	let flushed = pipe.FlushReady(70000000)
+	t.Assert(flushed.Len() == 1, "log filtered and delete+create correlated into 1 rename")
+	t.Assert(
+		flushed[0].kind == .Rename && flushed[0].fromPath == "src/a.lin" && flushed[0].path == "src/b.lin",
+		"pipeline rename output",
+	)
+	mock.Close()
+	t.Assert(mock.closed, "backend closed")
+}

@@ -49,19 +49,26 @@ pub struct WatchEvent {
 	pub isDir: Bool
 	pub size: I64
 	pub contentHash: U64
+	pub fromPath: String = ""
 }
 
 def WatchEvent: Eq, ToString {
 	/// Returns `true` if all event fields are equal.
 	pub fun Eq(self, other: WatchEvent) -> Bool {
 		self.path == other.path && self.kind == other.kind && self.isDir == other.isDir &&
-			self.size == other.size && self.contentHash == other.contentHash
+			self.size == other.size && self.contentHash == other.contentHash &&
+			self.fromPath == other.fromPath
 	}
 
 	/// Formats the event for logging and debugging.
 	pub fun ToString(self) -> String {
 		let tag = if self.isDir { "dir" } else { "file" }
-		self.kind.ToString() + " " + tag + " " + self.path + " size=" + self.size.ToString() +
+		let loc = if self.fromPath.Len() > 0 {
+			self.fromPath + " -> " + self.path
+		} else {
+			self.path
+		}
+		self.kind.ToString() + " " + tag + " " + loc + " size=" + self.size.ToString() +
 			" hash=" + self.contentHash.ToString()
 	}
 }

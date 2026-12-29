@@ -1,0 +1,42 @@
+//! Pure-Lin polling adapter implementing `WatchBackend` over `Watcher`.
+
+@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
+
+/// Adapts the built-in pure-Lin polling `Watcher` to the `WatchBackend` DIP trait.
+pub struct PollingBackend {
+	watcher: Watcher
+}
+
+def PollingBackend {
+	pub fun New(opts: WatchOptions) -> PollingBackend ! WatchError {
+		let w = try Watcher.New(opts)
+		.Ok(PollingBackend{ watcher: w })
+	}
+
+	pub fun Inner(self) -> Watcher {
+		self.watcher
+	}
+}
+
+def PollingBackend: WatchBackend {
+	pub fun Name(self) -> String {
+		"polling"
+	}
+
+	pub fun AddWatch(var self, path: String, recursive: Bool) -> Unit ! WatchError {
+		_ = recursive
+		self.watcher.Add(path)
+	}
+
+	pub fun RemoveWatch(var self, path: String) -> Bool {
+		self.watcher.Remove(path)
+	}
+
+	pub fun PollEvents(var self) -> List[WatchEvent] ! WatchError {
+		self.watcher.PollOnce()
+	}
+
+	pub fun Close(var self) {
+		self.watcher.Close()
+	}
+}
