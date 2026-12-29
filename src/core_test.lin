@@ -390,3 +390,40 @@ fun TestDiffSnapshotsDifferentialAndStress10k(t: ^testing.Test) {
 	let bigDiff = DiffSnapshots(bigPrev, bigNext)
 	t.Equal(bigDiff.Len(), 250)
 }
+
+@Test
+fun TestIgnoreFilterBloomEdgesAndFnvUnroll(t: ^testing.Test) {
+	// Standard ASCII small filter: same length & same first byte must still check full string.
+	let f = IgnoreFilter.New([".git", ".lin", "node_modules"])
+	t.Equal(f.IsIgnored(".git"), true)
+	t.Equal(f.IsIgnored(".gix"), false)
+	t.Equal(f.IsIgnored(".lin"), true)
+	t.Equal(f.IsIgnored("node_modules"), true)
+	t.Equal(f.IsIgnored("node_modulex"), false)
+	t.Equal(f.IsIgnored("中文"), false)
+	t.Equal(f.IsIgnored(""), false)
+
+	// Special cases: empty string, >=64-byte string, and non-ASCII UTF-8 entry.
+	let longName = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	let fSpecial = IgnoreFilter.New(["", longName, "忽略目录"])
+	t.Equal(fSpecial.IsIgnored(""), true)
+	t.Equal(fSpecial.IsIgnored(longName), true)
+	t.Equal(fSpecial.IsIgnored("忽略目录"), true)
+	t.Equal(fSpecial.IsIgnored("other"), false)
+
+	// Verify 4-byte unrolled Fnv1a64Update matches byte-by-byte streaming for lengths 0..17.
+	let sample = "0123456789abcdefX"
+	var l: I64 = 0
+	for l <= sample.Len() {
+		let sub = sample.Slice(0, l)
+		let bulk = Fnv1a64Bytes(sub.Bytes())
+		var step = Fnv1a64Init()
+		var i: I64 = 0
+		for i < l {
+			step = Fnv1a64Update(step, sample.Slice(i, i + 1).Bytes())
+			i += 1
+		}
+		t.Equal(bulk, step)
+		l += 1
+	}
+}

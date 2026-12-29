@@ -42,11 +42,24 @@ fun ScanSymlinkTarget(curPath: String, followSymlinks: Bool, visitedLinks: Set[S
 	}
 }
 
+@Inline
+fun MakeDirPrefix(dirPath: String) -> String {
+	let n = dirPath.Len()
+	if n == 0 {
+		return ""
+	}
+	if dirPath.ByteAt(n - 1) == b'/' {
+		return dirPath
+	}
+	dirPath + "/"
+}
+
 fun RecordFileEntry(
 	out: Map[String, FileSnapshot],
 	entryPath: String,
 	meta: fs.Metadata,
 	limits: WatchLimits,
+	hashBuf: List[U8],
 ) -> Unit ! WatchError {
 	if !out.Has(entryPath) && out.Len() >= limits.maxTrackedFiles {
 		return .Err(WatchError.New(.LimitExceeded, "maxTrackedFiles exceeded: " + limits.maxTrackedFiles.ToString()))
@@ -60,7 +73,7 @@ fun RecordFileEntry(
 		})
 		return .Ok(.())
 	}
-	let hash = match HashFileFnv1a64(entryPath, limits.maxHashFileBytes, meta.size) {
+	let hash = match HashFileFnv1a64WithBuf(entryPath, limits.maxHashFileBytes, meta.size, hashBuf) {
 		.Ok(h) => h
 		.Err(e) => {
 			if e.kind == .NotFound {
@@ -78,19 +91,107 @@ fun RecordFileEntry(
 	.Ok(.())
 }
 
-/// Scans a single root path into `out`.
-///
-/// When `allowMissingRoot` is `true` (used by `PollOnce`), a deleted root yields no entries
-/// so `DiffSnapshots` emits `.Remove` events for its previously tracked descendants.
-/// When `allowMissingRoot` is `false` (used by `Add`), a missing root returns `.NotFound`.
-pub fun ScanRootInto(
+fun ScanDirEntries(
+	dirPath: String,
+	depth: I64,
+	opts: WatchOptions,
+	ignoreFilter: IgnoreFilter,
+	out: Map[String, FileSnapshot],
+	visitedLinksOpt: ?Set[String],
+	hashBuf: List[U8],
+	var stackOpt: ?List[ScanFrame],
+) -> Unit ! WatchError {
+	let entries = match fs.ListEntries(dirPath) {
+		.Ok(list) => list
+		.Err(e) => {
+			if e.kind == .NotFound {
+				return .Ok(.())
+			}
+			return .Err(WatchError.New(.Io, "failed to list directory: " + dirPath + ": " + e.ToString()))
+		}
+	}
+	let dirPrefix = if !IS_WINDOWS_PATH {
+		MakeDirPrefix(dirPath)
+	} else {
+		""
+	}
+	let entryCount = entries.Len()
+	var i: I64 = 0
+	for i < entryCount {
+		let name = entries[i]
+		i += 1
+		if name == "." || name == ".." {
+			continue
+		}
+		if ignoreFilter.IsIgnored(name) {
+			continue
+		}
+		try ValidateEntryName(name)
+		let childDepth = depth + 1
+		if childDepth > opts.limits.maxDepth {
+			return .Err(WatchError.New(.LimitExceeded, "maxDepth exceeded: " + opts.limits.maxDepth.ToString()))
+		}
+		let childPath = if !IS_WINDOWS_PATH {
+			dirPrefix + name
+		} else {
+			path.Path.New(dirPath).Join(name).AsString()
+		}
+		let childMetaRaw = match fs.Lstat(childPath) {
+			.Ok(m) => m
+			.Err(e) => {
+				if e.kind == .NotFound {
+					continue
+				}
+				return .Err(WatchError.New(.Io, "failed to lstat entry: " + childPath + ": " + e.ToString()))
+			}
+		}
+		let childMeta = if childMetaRaw.isSymlink {
+			if !opts.followSymlinks {
+				continue
+			}
+			match visitedLinksOpt {
+				.Some(vl) => match ScanSymlinkTarget(childPath, true, vl) {
+					.Ok(m) => m
+					.Err(e) => {
+						if e.kind == .NotFound {
+							continue
+						}
+						return .Err(e)
+					}
+				}
+				.None => childMetaRaw
+			}
+		} else {
+			childMetaRaw
+		}
+		try RecordFileEntry(out, childPath, childMeta, opts.limits, hashBuf)
+		if childMeta.isDir && opts.recursive {
+			match stackOpt {
+				.Some(st) => st.Push(ScanFrame{ dirPath: childPath; depth: childDepth })
+				.None => {
+					let st = List[ScanFrame].WithCapacity(8)
+					st.Push(ScanFrame{ dirPath: childPath; depth: childDepth })
+					stackOpt = .Some(st)
+				}
+			}
+		}
+	}
+	.Ok(.())
+}
+
+fun ScanRootIntoWithBuf(
 	root: String,
 	opts: WatchOptions,
 	ignoreFilter: IgnoreFilter,
 	out: Map[String, FileSnapshot],
 	allowMissingRoot: Bool,
+	hashBuf: List[U8],
 ) -> Unit ! WatchError {
-	let visitedLinks = Set[String].New()
+	let visitedLinksOpt: ?Set[String] = if opts.followSymlinks {
+		.Some(Set[String].New())
+	} else {
+		.None
+	}
 	let rootMetaRaw = match fs.Lstat(root) {
 		.Ok(m) => m
 		.Err(e) => {
@@ -107,83 +208,83 @@ pub fun ScanRootInto(
 		if !opts.followSymlinks {
 			return .Err(WatchError.New(.SymlinkBlocked, "symlink root blocked: " + root))
 		}
-		try ScanSymlinkTarget(root, true, visitedLinks)
+		match visitedLinksOpt {
+			.Some(vl) => try ScanSymlinkTarget(root, true, vl)
+			.None => rootMetaRaw
+		}
 	} else {
 		rootMetaRaw
 	}
 
 	if rootMeta.isDir {
-		visitedLinks.Add(root)
+		if let .Some(vl) = visitedLinksOpt {
+			vl.Add(root)
+		}
 	}
-	try RecordFileEntry(out, root, rootMeta, opts.limits)
+	try RecordFileEntry(out, root, rootMeta, opts.limits, hashBuf)
 	if !rootMeta.isDir {
 		return .Ok(.())
 	}
 
-	let stack: List[ScanFrame] = [ScanFrame{ dirPath: root; depth: 0 }]
-	for stack.Len() > 0 {
-		let frame = match stack.Pop() {
-			.Some(f) => f
+	var stackOpt: ?List[ScanFrame] = .None
+	try ScanDirEntries(root, 0, opts, ignoreFilter, out, visitedLinksOpt, hashBuf, var stackOpt)
+	for true {
+		let nextFrame: ?ScanFrame = match stackOpt {
+			.Some(st) => st.Pop()
+			.None => .None
+		}
+		match nextFrame {
+			.Some(frame) => try ScanDirEntries(
+				frame.dirPath,
+				frame.depth,
+				opts,
+				ignoreFilter,
+				out,
+				visitedLinksOpt,
+				hashBuf,
+				var stackOpt,
+			)
 			.None => break
-		}
-		let entries = match fs.ListEntries(frame.dirPath) {
-			.Ok(list) => list
-			.Err(e) => {
-				if e.kind == .NotFound {
-					continue
-				}
-				return .Err(WatchError.New(.Io, "failed to list directory: " + frame.dirPath + ": " + e.ToString()))
-			}
-		}
-		let entryCount = entries.Len()
-		var i: I64 = 0
-		for i < entryCount {
-			let name = entries[i]
-			i += 1
-			if name == "." || name == ".." {
-				continue
-			}
-			if ignoreFilter.IsIgnored(name) {
-				continue
-			}
-			try ValidateEntryName(name)
-			let childDepth = frame.depth + 1
-			if childDepth > opts.limits.maxDepth {
-				return .Err(WatchError.New(.LimitExceeded, "maxDepth exceeded: " + opts.limits.maxDepth.ToString()))
-			}
-			let childPath = path.Path.New(frame.dirPath).Join(name).AsString()
-			let childMetaRaw = match fs.Lstat(childPath) {
-				.Ok(m) => m
-				.Err(e) => {
-					if e.kind == .NotFound {
-						continue
-					}
-					return .Err(WatchError.New(.Io, "failed to lstat entry: " + childPath + ": " + e.ToString()))
-				}
-			}
-			let childMeta = if childMetaRaw.isSymlink {
-				if !opts.followSymlinks {
-					continue
-				}
-				match ScanSymlinkTarget(childPath, true, visitedLinks) {
-					.Ok(m) => m
-					.Err(e) => {
-						if e.kind == .NotFound {
-							continue
-						}
-						return .Err(e)
-					}
-				}
-			} else {
-				childMetaRaw
-			}
-			try RecordFileEntry(out, childPath, childMeta, opts.limits)
-			if childMeta.isDir && opts.recursive {
-				stack.Push(ScanFrame{ dirPath: childPath; depth: childDepth })
-			}
 		}
 	}
 	.Ok(.())
+}
+
+/// Scans a single root path into `out`.
+///
+/// When `allowMissingRoot` is `true` (used by `PollOnce`), a deleted root yields no entries
+/// so `DiffSnapshots` emits `.Remove` events for its previously tracked descendants.
+/// When `allowMissingRoot` is `false` (used by `Add`), a missing root returns `.NotFound`.
+pub fun ScanRootInto(
+	root: String,
+	opts: WatchOptions,
+	ignoreFilter: IgnoreFilter,
+	out: Map[String, FileSnapshot],
+	allowMissingRoot: Bool,
+) -> Unit ! WatchError {
+	let hashBuf = List[U8].WithCapacity(256)
+	ScanRootIntoWithBuf(root, opts, ignoreFilter, out, allowMissingRoot, hashBuf)
+}
+
+fun ScanRootsWithCapacity(
+	roots: List[String],
+	opts: WatchOptions,
+	ignoreFilter: IgnoreFilter,
+	capacityHint: I64,
+) -> Map[String, FileSnapshot] ! WatchError {
+	let out = if capacityHint > 0 {
+		Map[String, FileSnapshot].WithCapacity(capacityHint)
+	} else {
+		Map[String, FileSnapshot].New()
+	}
+	let hashBuf = List[U8].WithCapacity(256)
+	let n = roots.Len()
+	var i: I64 = 0
+	for i < n {
+		try ScanRootIntoWithBuf(roots[i], opts, ignoreFilter, out, true, hashBuf)
+		i += 1
+	}
+	.Ok(out)
 }
 
 /// Scans all `roots` into a fresh snapshot map using the given options and ignore filter.
@@ -192,12 +293,5 @@ pub fun ScanRoots(
 	opts: WatchOptions,
 	ignoreFilter: IgnoreFilter,
 ) -> Map[String, FileSnapshot] ! WatchError {
-	let out = Map[String, FileSnapshot].New()
-	let n = roots.Len()
-	var i: I64 = 0
-	for i < n {
-		try ScanRootInto(roots[i], opts, ignoreFilter, out, true)
-		i += 1
-	}
-	.Ok(out)
+	ScanRootsWithCapacity(roots, opts, ignoreFilter, 0)
 }

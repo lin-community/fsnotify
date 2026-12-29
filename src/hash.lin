@@ -6,15 +6,8 @@ import std.fs
 
 const HASH_CHUNK_BYTES: I64 = 65536
 
-/// Streams `filePath` and computes its FNV-1a 64-bit hash.
-///
-/// Files with `knownSize > maxHashFileBytes` return `0` without opening the file so
-/// callers fall back to `size`-only comparison. If the file grows past `maxHashFileBytes`
-/// while reading, hashing stops early and returns `0`.
-///
-/// Returns `.Err(.NotFound)` if the file vanished before/during open so directory
-/// scanners can skip transient races cleanly.
-pub fun HashFileFnv1a64(filePath: String, maxHashFileBytes: I64, knownSize: I64) -> U64 ! WatchError {
+/// Streams `filePath` into reusable `buf` and computes its FNV-1a 64-bit hash.
+fun HashFileFnv1a64WithBuf(filePath: String, maxHashFileBytes: I64, knownSize: I64, buf: List[U8]) -> U64 ! WatchError {
 	if knownSize > maxHashFileBytes {
 		return .Ok(0u64)
 	}
@@ -32,12 +25,11 @@ pub fun HashFileFnv1a64(filePath: String, maxHashFileBytes: I64, knownSize: I64)
 	}
 	defer f.Close()
 
-	let initCap = if knownSize >= 0 && knownSize < HASH_CHUNK_BYTES - 1 {
+	let chunkCap = if knownSize >= 0 && knownSize < HASH_CHUNK_BYTES - 1 {
 		knownSize + 1
 	} else {
 		HASH_CHUNK_BYTES
 	}
-	let buf = List[U8].WithCapacity(initCap)
 	var h = Fnv1a64Init()
 	var totalRead: I64 = 0
 	for true {
@@ -46,10 +38,10 @@ pub fun HashFileFnv1a64(filePath: String, maxHashFileBytes: I64, knownSize: I64)
 		if remaining < 0 {
 			return .Ok(0u64)
 		}
-		let want = if remaining + 1 < initCap {
+		let want = if remaining + 1 < chunkCap {
 			remaining + 1
 		} else {
-			initCap
+			chunkCap
 		}
 		let n = match f.Read(buf, want) {
 			.Ok(count) => count
@@ -70,4 +62,28 @@ pub fun HashFileFnv1a64(filePath: String, maxHashFileBytes: I64, knownSize: I64)
 		h = Fnv1a64Update(h, buf.AsSlice())
 	}
 	.Ok(h)
+}
+
+/// Streams `filePath` and computes its FNV-1a 64-bit hash.
+///
+/// Files with `knownSize > maxHashFileBytes` return `0` without opening the file so
+/// callers fall back to `size`-only comparison. If the file grows past `maxHashFileBytes`
+/// while reading, hashing stops early and returns `0`.
+///
+/// Returns `.Err(.NotFound)` if the file vanished before/during open so directory
+/// scanners can skip transient races cleanly.
+pub fun HashFileFnv1a64(filePath: String, maxHashFileBytes: I64, knownSize: I64) -> U64 ! WatchError {
+	if knownSize > maxHashFileBytes {
+		return .Ok(0u64)
+	}
+	if knownSize == 0 && maxHashFileBytes == 0 {
+		return .Ok(0u64)
+	}
+	let initCap = if knownSize >= 0 && knownSize < HASH_CHUNK_BYTES - 1 {
+		knownSize + 1
+	} else {
+		HASH_CHUNK_BYTES
+	}
+	let buf = List[U8].WithCapacity(initCap)
+	HashFileFnv1a64WithBuf(filePath, maxHashFileBytes, knownSize, buf)
 }

@@ -23,9 +23,15 @@ pub fun Fnv1a64Update(hash: U64, data: Slice[U8]) -> U64 {
 	var h = hash
 	let n = data.Len()
 	var i: I64 = 0
+	for i + 4 <= n {
+		h = (h ^ (data[i] as U64)) * FNV1A_64_PRIME
+		h = (h ^ (data[i + 1] as U64)) * FNV1A_64_PRIME
+		h = (h ^ (data[i + 2] as U64)) * FNV1A_64_PRIME
+		h = (h ^ (data[i + 3] as U64)) * FNV1A_64_PRIME
+		i += 4
+	}
 	for i < n {
-		h ^= data[i] as U64
-		h = h * FNV1A_64_PRIME
+		h = (h ^ (data[i] as U64)) * FNV1A_64_PRIME
 		i += 1
 	}
 	h
@@ -130,6 +136,10 @@ pub struct IgnoreFilter {
 	small: List[String]
 	large: Set[String]
 	useSet: Bool
+	smallLenMask: U64 = 0u64
+	smallFirstLo: U64 = 0u64
+	smallFirstHi: U64 = 0u64
+	smallHasNonAsciiOrEmpty: Bool = false
 }
 
 def IgnoreFilter {
@@ -138,12 +148,39 @@ def IgnoreFilter {
 		let n = ignoreNames.Len()
 		if n <= 8 {
 			let smallCopy = List[String].WithCapacity(n)
+			var lenMask: U64 = 0u64
+			var firstLo: U64 = 0u64
+			var firstHi: U64 = 0u64
+			var hasSpecial = false
 			var i: I64 = 0
 			for i < n {
-				smallCopy.Push(ignoreNames[i])
+				let s = ignoreNames[i]
+				smallCopy.Push(s)
+				let sl = s.Len()
+				if sl == 0 || sl >= 64 {
+					hasSpecial = true
+				} else {
+					lenMask |= 1u64 << (sl as U64)
+					let b0 = s.ByteAt(0)
+					if b0 < 64u8 {
+						firstLo |= 1u64 << (b0 as U64)
+					} else if b0 < 128u8 {
+						firstHi |= 1u64 << ((b0 - 64u8) as U64)
+					} else {
+						hasSpecial = true
+					}
+				}
 				i += 1
 			}
-			return IgnoreFilter{ small: smallCopy; large: Set[String].New(); useSet: false }
+			return IgnoreFilter{
+				small: smallCopy
+				large: Set[String].New()
+				useSet: false
+				smallLenMask: lenMask
+				smallFirstLo: firstLo
+				smallFirstHi: firstHi
+				smallHasNonAsciiOrEmpty: hasSpecial
+			}
 		}
 		let set = Set[String].WithCapacity(n)
 		var i: I64 = 0
@@ -155,14 +192,37 @@ def IgnoreFilter {
 	}
 
 	/// Returns `true` if an entry basename matches an ignored name exactly.
+	@Inline
 	pub fun IsIgnored(self, name: String) -> Bool {
 		if self.useSet {
 			return self.large.Has(name)
 		}
-		let n = self.small.Len()
+		let small = self.small
+		let n = small.Len()
+		if n == 0 {
+			return false
+		}
+		let nameLen = name.Len()
+		if !self.smallHasNonAsciiOrEmpty && nameLen > 0 && nameLen < 64 {
+			if ((self.smallLenMask >> (nameLen as U64)) & 1u64) == 0u64 {
+				return false
+			}
+			let b0 = name.ByteAt(0)
+			if b0 < 64u8 {
+				if ((self.smallFirstLo >> (b0 as U64)) & 1u64) == 0u64 {
+					return false
+				}
+			} else if b0 < 128u8 {
+				if ((self.smallFirstHi >> ((b0 - 64u8) as U64)) & 1u64) == 0u64 {
+					return false
+				}
+			} else {
+				return false
+			}
+		}
 		var i: I64 = 0
 		for i < n {
-			if self.small[i] == name {
+			if small[i] == name {
 				return true
 			}
 			i += 1
@@ -210,6 +270,8 @@ pub fun CoalesceEvent(prev: EventKind, next: EventKind) -> ?EventKind {
 	}
 }
 
+@NoGC
+@Inline
 fun ComparePathBytes(a: String, b: String) -> Ordering {
 	let aLen = a.Len()
 	let bLen = b.Len()
@@ -235,6 +297,8 @@ fun ComparePathBytes(a: String, b: String) -> Ordering {
 	.Equal
 }
 
+@NoGC
+@Inline
 fun EventKindRank(kind: EventKind) -> I64 {
 	match kind {
 		.Remove => 0
@@ -244,6 +308,7 @@ fun EventKindRank(kind: EventKind) -> I64 {
 	}
 }
 
+@Inline
 fun EventLess(a: WatchEvent, b: WatchEvent) -> Bool {
 	match ComparePathBytes(a.path, b.path) {
 		.Less => true
@@ -277,7 +342,7 @@ fun MergeSortEvents(var events: List[WatchEvent]) {
 			var ri = mid
 			var out = left
 			for li < mid && ri < right {
-				if EventLess(events[li], events[ri]) || !EventLess(events[ri], events[li]) {
+				if !EventLess(events[ri], events[li]) {
 					aux[out] = events[li]
 					li += 1
 				} else {
@@ -315,9 +380,11 @@ fun MergeSortEvents(var events: List[WatchEvent]) {
 /// occurs when snapshots are identical.
 pub fun DiffSnapshots(prev: Map[String, FileSnapshot], next: Map[String, FileSnapshot]) -> List[WatchEvent] {
 	var events: List[WatchEvent] = []
+	var matchedInPrev: I64 = 0
 	for p, oldSnap in prev {
 		match next.Get(p) {
 			.Some(newSnap) => {
+				matchedInPrev += 1
 				if oldSnap.isDir != newSnap.isDir || oldSnap.size != newSnap.size ||
 						oldSnap.contentHash != newSnap.contentHash {
 					events.Push(WatchEvent{
@@ -340,15 +407,23 @@ pub fun DiffSnapshots(prev: Map[String, FileSnapshot], next: Map[String, FileSna
 			}
 		}
 	}
-	for p, newSnap in next {
-		if !prev.Has(p) {
-			events.Push(WatchEvent{
-				path: p
-				kind: .Create
-				isDir: newSnap.isDir
-				size: newSnap.size
-				contentHash: newSnap.contentHash
-			})
+	let expectedCreates = next.Len() - matchedInPrev
+	if expectedCreates > 0 {
+		var created: I64 = 0
+		for p, newSnap in next {
+			if !prev.Has(p) {
+				events.Push(WatchEvent{
+					path: p
+					kind: .Create
+					isDir: newSnap.isDir
+					size: newSnap.size
+					contentHash: newSnap.contentHash
+				})
+				created += 1
+				if created == expectedCreates {
+					break
+				}
+			}
 		}
 	}
 	if events.Len() > 1 {

@@ -245,12 +245,12 @@ def Watcher {
 			ReleaseLock(self.lock)
 			return .Err(WatchError.New(.LimitExceeded, "maxWatches exceeded: " + limit.ToString()))
 		}
-		let optsCopy = CloneOptions((*st).opts)
+		let optsRef = (*st).opts
 		let filterCopy = (*st).ignoreFilter
 		ReleaseLock(self.lock)
 
 		let scanned = Map[String, FileSnapshot].New()
-		try ScanRootInto(cleanRoot, optsCopy, filterCopy, scanned, false)
+		try ScanRootInto(cleanRoot, optsRef, filterCopy, scanned, false)
 
 		AcquireLock(self.lock)
 		if (*st).closed {
@@ -266,14 +266,11 @@ def Watcher {
 			ReleaseLock(self.lock)
 			return .Err(WatchError.New(.LimitExceeded, "maxWatches exceeded: " + limit.ToString()))
 		}
-		let keys = scanned.Keys()
 		var newEntries: I64 = 0
-		var ci: I64 = 0
-		for ci < keys.Len() {
-			if !(*st).snapshot.Has(keys[ci]) {
+		for k, _ in scanned {
+			if !(*st).snapshot.Has(k) {
 				newEntries += 1
 			}
-			ci += 1
 		}
 		if (*st).snapshot.Len() + newEntries > (*st).opts.limits.maxTrackedFiles {
 			let limit = (*st).opts.limits.maxTrackedFiles
@@ -282,14 +279,8 @@ def Watcher {
 		}
 		(*st).roots.Push(cleanRoot)
 		(*st).rootsVersion += 1
-		var mi: I64 = 0
-		for mi < keys.Len() {
-			let k = keys[mi]
-			mi += 1
-			match scanned.Get(k) {
-				.Some(snap) => (*st).snapshot.Set(k, snap)
-				.None => {}
-			}
+		for k, snap in scanned {
+			(*st).snapshot.Set(k, snap)
 		}
 		ReleaseLock(self.lock)
 		.Ok(.())
@@ -369,11 +360,12 @@ def Watcher {
 			}
 			let ver = (*st).rootsVersion
 			let rootsCopy = CloneStrings((*st).roots)
-			let optsCopy = CloneOptions((*st).opts)
+			let optsRef = (*st).opts
 			let filterCopy = (*st).ignoreFilter
+			let prevCap = (*st).snapshot.Len()
 			ReleaseLock(self.lock)
 
-			let nextSnap = try ScanRoots(rootsCopy, optsCopy, filterCopy)
+			let nextSnap = try ScanRootsWithCapacity(rootsCopy, optsRef, filterCopy, prevCap)
 
 			AcquireLock(self.lock)
 			if (*st).closed {

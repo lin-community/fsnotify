@@ -21,6 +21,23 @@ pub fun CorrelateRenamesDetailed(events: List[WatchEvent]) -> struct(List[WatchE
 	if n < 2 {
 		return .(events, [])
 	}
+	var hasRemove = false
+	var hasCreate = false
+	var scanIdx: I64 = 0
+	for scanIdx < n {
+		let ev = events[scanIdx]
+		if !ev.isDir && ev.size > 0 && ev.contentHash != 0u64 {
+			if ev.kind == .Remove {
+				hasRemove = true
+			} else if ev.kind == .Create {
+				hasCreate = true
+			}
+		}
+		scanIdx += 1
+	}
+	if !hasRemove || !hasCreate {
+		return .(events, [])
+	}
 	let consumed = List[Bool].WithCapacity(n)
 	var ci: I64 = 0
 	for ci < n {

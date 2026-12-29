@@ -25,7 +25,7 @@
 
 ```toml
 [dependencies]
-"lin-community/fsnotify" = "0.1.2"
+"lin-community/fsnotify" = "0.1.4"
 ```
 
 使用 `PollOnce` 进行确定性轮询：
@@ -111,16 +111,16 @@ pub fun WatchBackground(root: String) -> Unit ! fsnotify.WatchError {
 
 ## 性能基线（Performance Baselines）
 
-在 `Lin 0.20.2` / `aarch64-macos` 下实跑 `lin bench . --samples 5 --time 200ms`：
+在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`）下实跑 `lin bench . --samples 5 --time 200ms`：
 
-| 基准用例 | Median | Mean | B/op | allocs/op |
-| --- | ---: | ---: | ---: | ---: |
-| `BenchDiffSnapshots1k` | `3.1 ms` | `3.6 ms` | `71.1 KB` | `28` |
-| `BenchDiffSnapshots10kNoChange` | `32.5 ms` | `40.2 ms` | `1.0 MB` | `29` |
-| `BenchIgnoreFilter1k` | `222.9 us` | `219.3 us` | `0 B` | `0` |
-| `BenchPollSmallDir` | `839.2 us` | `846.3 us` | `5.1 KB` | `73` |
+| 基准用例 | `0.1.3` 基线 | `0.1.4` 优化后 | 加速比 | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchDiffSnapshots10kNoChange` | `1.2 ms` | `680.2 us` | `1.76x` | `0 B` | `0` |
+| `BenchDiffSnapshots1k` | `144.9 us` | `83.5 us` | `1.74x` | `11.6 KB` | `8` |
+| `BenchPollSmallDir` | `122.2 us` (`63a`) | `97.2 us` | `1.26x` | `2.7 KB` | `37` |
+| `BenchIgnoreFilter1k` | `6.1 us` | `5.6 us` | `1.09x` | `0 B` | `0` |
 
-上述 `Lin 0.20.2` 历史基线中，`DiffSnapshots` 从 1k 到 10k 条目呈线性扩展（约 10.5x，当时主要分配来自 `Map.Keys()`；后续提交已改为直接遍历 `Snapshot` 映射消除 `Keys()` 分配）；`IgnoreFilter` 单次千项过滤零堆分配；`HashFileFnv1a64` 按 `min(knownSize + 1, 64 KiB)` 精确预分配读缓冲，8 文件目录轮询仅 `5.1 KB/op`。
+`DiffSnapshots` 在首遍遍历 `prev` 时统计已匹配键数，在 `matched == next.Len()` 时直接跳过第二遍新增扫描（并在找到全部新增项后提前退出）；`IgnoreFilter` 为小列表预计算长度与首字节位图预筛；`ScanRootInto` 跨文件复用单个流式哈希缓冲并按目录预拼路径前缀，大幅降低轮询分配。
 
 ## 本地验证
 

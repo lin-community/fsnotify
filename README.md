@@ -25,7 +25,7 @@ Add to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/fsnotify" = "0.1.2"
+"lin-community/fsnotify" = "0.1.4"
 ```
 
 Deterministic polling with `PollOnce`:
@@ -111,16 +111,16 @@ pub fun WatchBackground(root: String) -> Unit ! fsnotify.WatchError {
 
 ## Performance Baselines
 
-Measured with `lin bench . --samples 5 --time 200ms` (`Lin 0.20.2`, `aarch64-macos`):
+Measured with `lin bench . --samples 5 --time 200ms` on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`):
 
-| Benchmark | Median | Mean | B/op | allocs/op |
-| --- | ---: | ---: | ---: | ---: |
-| `BenchDiffSnapshots1k` | `3.1 ms` | `3.6 ms` | `71.1 KB` | `28` |
-| `BenchDiffSnapshots10kNoChange` | `32.5 ms` | `40.2 ms` | `1.0 MB` | `29` |
-| `BenchIgnoreFilter1k` | `222.9 us` | `219.3 us` | `0 B` | `0` |
-| `BenchPollSmallDir` | `839.2 us` | `846.3 us` | `5.1 KB` | `73` |
+| Benchmark | `0.1.3` Baseline | `0.1.4` Optimized | Speedup | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchDiffSnapshots10kNoChange` | `1.2 ms` | `680.2 us` | `1.76x` | `0 B` | `0` |
+| `BenchDiffSnapshots1k` | `144.9 us` | `83.5 us` | `1.74x` | `11.6 KB` | `8` |
+| `BenchPollSmallDir` | `122.2 us` (`63a`) | `97.2 us` | `1.26x` | `2.7 KB` | `37` |
+| `BenchIgnoreFilter1k` | `6.1 us` | `5.6 us` | `1.09x` | `0 B` | `0` |
 
-`DiffSnapshots` scaled linearly in that `Lin 0.20.2` baseline (~10.5x from 1k to 10k entries, previously dominated by `Map.Keys()` snapshot enumeration; later commits iterate `Snapshot` maps directly to avoid `Keys()` allocations), `IgnoreFilter` performs zero heap allocations per lookup pass, and `HashFileFnv1a64` sizes its read buffer to `min(knownSize + 1, 64 KiB)` to keep small-file polling compact (`5.1 KB/op` across 8 files).
+`DiffSnapshots` tracks matched keys in `prev` to skip the second-pass creation scan whenever `matched == next.Len()` (with early exit once all `next.Len() - matched` creates are found), `IgnoreFilter` pre-filters tiny ignore lists with length + first-byte bitmasks, and `ScanRootInto` reuses a single streaming hash buffer and per-directory prefix across entries.
 
 ## Verification
 
