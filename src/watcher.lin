@@ -14,6 +14,7 @@ struct WatcherState {
 	opts: WatchOptions
 	ignoreFilter: IgnoreFilter
 	roots: List[String]
+	rootsVersion: I64
 	snapshot: Map[String, FileSnapshot]
 	closed: Bool
 	started: Bool
@@ -76,6 +77,7 @@ fun FlushExpiredPending(
 	debounceNanos: I64,
 ) {
 	let keys = pending.Keys()
+	let matured: List[WatchEvent] = []
 	var i: I64 = 0
 	for i < keys.Len() {
 		let k = keys[i]
@@ -84,11 +86,27 @@ fun FlushExpiredPending(
 			.Some(item) => {
 				if nowNanos.SaturatingSub(item.lastSeenNanos) >= debounceNanos {
 					_ = pending.Delete(k)
-					_ = ch.TrySend(item.event)
+					matured.Push(item.event)
 				}
 			}
 			.None => {}
 		}
+	}
+	if matured.Len() == 0 {
+		return
+	}
+	var ready = if matured.Len() > 1 {
+		CorrelateRenames(matured)
+	} else {
+		matured
+	}
+	if ready.Len() > 1 {
+		MergeSortEvents(var ready)
+	}
+	var ri: I64 = 0
+	for ri < ready.Len() {
+		_ = ch.TrySend(ready[ri])
+		ri += 1
 	}
 }
 
@@ -104,6 +122,7 @@ fun MergePendingEvent(pending: Map[String, PendingEvent], ev: WatchEvent, nowNan
 							isDir: ev.isDir
 							size: ev.size
 							contentHash: ev.contentHash
+							fromPath: ev.fromPath
 						}
 						lastSeenNanos: nowNanos
 					})
@@ -176,7 +195,6 @@ fun RunBackgroundLoop(
 	}
 	var outCh = ch
 	outCh.Close()
-	_ = doneCh.TrySend(true)
 	var dCh = doneCh
 	dCh.Close()
 }
@@ -193,6 +211,7 @@ def Watcher {
 			opts: ownedOpts
 			ignoreFilter: filter
 			roots: List[String].New()
+			rootsVersion: 0
 			snapshot: Map[String, FileSnapshot].New()
 			closed: false
 			started: false
@@ -262,6 +281,7 @@ def Watcher {
 			return .Err(WatchError.New(.LimitExceeded, "maxTrackedFiles exceeded: " + limit.ToString()))
 		}
 		(*st).roots.Push(cleanRoot)
+		(*st).rootsVersion += 1
 		var mi: I64 = 0
 		for mi < keys.Len() {
 			let k = keys[mi]
@@ -310,6 +330,7 @@ def Watcher {
 			ri += 1
 		}
 		(*st).roots = newRoots
+		(*st).rootsVersion += 1
 
 		let keys = (*st).snapshot.Keys()
 		var ki: I64 = 0
@@ -338,32 +359,42 @@ def Watcher {
 	/// Performs one immediate scan across all watched roots and returns deterministic diff events.
 	pub fun PollOnce(self) -> List[WatchEvent] ! WatchError {
 		let st = self.state
-		AcquireLock(self.lock)
-		if (*st).closed {
+		var attempt: I64 = 0
+		for attempt < 8 {
+			attempt += 1
+			AcquireLock(self.lock)
+			if (*st).closed {
+				ReleaseLock(self.lock)
+				return .Err(WatchError.New(.Closed, "watcher is closed"))
+			}
+			let ver = (*st).rootsVersion
+			let rootsCopy = CloneStrings((*st).roots)
+			let optsCopy = CloneOptions((*st).opts)
+			let filterCopy = (*st).ignoreFilter
 			ReleaseLock(self.lock)
-			return .Err(WatchError.New(.Closed, "watcher is closed"))
-		}
-		let rootsCopy = CloneStrings((*st).roots)
-		let optsCopy = CloneOptions((*st).opts)
-		let filterCopy = (*st).ignoreFilter
-		ReleaseLock(self.lock)
 
-		let nextSnap = try ScanRoots(rootsCopy, optsCopy, filterCopy)
+			let nextSnap = try ScanRoots(rootsCopy, optsCopy, filterCopy)
 
-		AcquireLock(self.lock)
-		if (*st).closed {
+			AcquireLock(self.lock)
+			if (*st).closed {
+				ReleaseLock(self.lock)
+				return .Err(WatchError.New(.Closed, "watcher is closed"))
+			}
+			if (*st).rootsVersion != ver && attempt < 8 {
+				ReleaseLock(self.lock)
+				continue
+			}
+			let events = DiffSnapshots((*st).snapshot, nextSnap)
+			if events.Len() > (*st).opts.limits.maxEventsQueue {
+				let limit = (*st).opts.limits.maxEventsQueue
+				ReleaseLock(self.lock)
+				return .Err(WatchError.New(.LimitExceeded, "maxEventsQueue exceeded: " + limit.ToString()))
+			}
+			(*st).snapshot = nextSnap
 			ReleaseLock(self.lock)
-			return .Err(WatchError.New(.Closed, "watcher is closed"))
+			return .Ok(events)
 		}
-		let events = DiffSnapshots((*st).snapshot, nextSnap)
-		if events.Len() > (*st).opts.limits.maxEventsQueue {
-			let limit = (*st).opts.limits.maxEventsQueue
-			ReleaseLock(self.lock)
-			return .Err(WatchError.New(.LimitExceeded, "maxEventsQueue exceeded: " + limit.ToString()))
-		}
-		(*st).snapshot = nextSnap
-		ReleaseLock(self.lock)
-		.Ok(events)
+		.Ok([])
 	}
 
 	/// Starts the background polling coroutine and returns the bounded event channel.
@@ -406,7 +437,12 @@ def Watcher {
 		let st = self.state
 		AcquireLock(self.lock)
 		if (*st).closed {
+			let doneCh = (*st).doneCh
+			let hasRunner = (*st).hasRunner
 			ReleaseLock(self.lock)
+			if hasRunner {
+				_ = doneCh.RecvTimeoutMs(2000)
+			}
 			return
 		}
 		(*st).closed = true

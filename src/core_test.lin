@@ -75,12 +75,12 @@ fun TestValidatePathAndTraversal(t: ^testing.Test) {
 
 @Test
 fun TestIsPathUnderRoot(t: ^testing.Test) {
-	t.Assert(IsPathUnderRoot("/tmp/watch", "/tmp/watch"))
-	t.Assert(IsPathUnderRoot("/tmp/watch", "/tmp/watch/a.txt"))
-	t.Assert(IsPathUnderRoot("/tmp/watch", "/tmp/watch/sub/b.txt"))
-	t.Assert(IsPathUnderRoot("/tmp/watch/", "/tmp/watch/a.txt"))
-	t.Assert(!IsPathUnderRoot("/tmp/watch", "/tmp/watcher/a.txt"))
-	t.Assert(!IsPathUnderRoot("/tmp/watch", "/tmp/wat"))
+	t.Assert(IsPathUnderRoot("/work/watch", "/work/watch"))
+	t.Assert(IsPathUnderRoot("/work/watch", "/work/watch/a.txt"))
+	t.Assert(IsPathUnderRoot("/work/watch", "/work/watch/sub/b.txt"))
+	t.Assert(IsPathUnderRoot("/work/watch/", "/work/watch/a.txt"))
+	t.Assert(!IsPathUnderRoot("/work/watch", "/work/watcher/a.txt"))
+	t.Assert(!IsPathUnderRoot("/work/watch", "/work/wat"))
 }
 
 @Test

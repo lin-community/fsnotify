@@ -119,10 +119,10 @@ pub fun IsPathUnderRoot(root: String, candidate: String) -> Bool {
 	if !candidate.StartsWith(root) {
 		return false
 	}
-	if root.ByteAt(rLen - 1) == b'/' {
+	if IsPathSepByte(root.ByteAt(rLen - 1)) {
 		return true
 	}
-	candidate.ByteAt(rLen) == b'/'
+	IsPathSepByte(candidate.ByteAt(rLen))
 }
 
 /// Precompiled basename ignore matcher using linear scan for tiny lists and `Set[String]` for larger lists.

@@ -512,3 +512,172 @@ fun TestWatcherStartAndCleanShutdown(t: ^testing.Test) {
 	let longMs = (time.NowNanos() - longStart) / 1000000
 	t.Assert(longMs < 500, "long-poll Close must wake immediately (<500ms), got " + longMs.ToString() + "ms")
 }
+
+@Test
+fun TestWatcherCreateWriteRenameDeleteAndDebouncedRename(t: ^testing.Test) {
+	let dir = UniqueTestDir(t, "rename-e2e")
+	let orig = path.Path.New(dir).Join("draft.txt").AsString()
+	let moved = path.Path.New(dir).Join("published.txt").AsString()
+
+	// 1. PollOnce + CorrelateRenames across create -> write -> rename -> delete.
+	let w = MustNewWatcher(t, WatchOptions.Default())
+	defer w.Close()
+	t.Assert(w.Add(dir).IsOk())
+
+	MustWriteFile(t, orig, "v1-payload-content")
+	let createEvs = t.AssertOk(w.PollOnce())
+	t.Assert(FindEvent(createEvs, orig, .Create), "expected Create for draft.txt")
+
+	MustWriteFile(t, orig, "v2-updated-payload-content")
+	let writeEvs = t.AssertOk(w.PollOnce())
+	t.Assert(FindEvent(writeEvs, orig, .Modify), "expected Modify for draft.txt")
+
+	t.Assert(fs.Rename(orig, moved).IsOk())
+	let rawRenameEvs = t.AssertOk(w.PollOnce())
+	let correlated = CorrelateRenames(rawRenameEvs)
+	t.Equal(correlated.Len(), 1)
+	t.Equal(correlated[0].kind, .Rename)
+	t.Equal(correlated[0].path, path.Path.New(moved).Clean().AsString())
+	t.Equal(correlated[0].fromPath, path.Path.New(orig).Clean().AsString())
+
+	t.Assert(fs.Remove(moved).IsOk())
+	let delEvs = t.AssertOk(w.PollOnce())
+	t.Assert(FindEvent(delEvs, moved, .Remove), "expected Remove for published.txt")
+
+	// 2. Live debounced background watcher automatically correlates rename into .Rename event.
+	let dir2 = UniqueTestDir(t, "rename-bg")
+	let src2 = path.Path.New(dir2).Join("before.dat").AsString()
+	let dst2 = path.Path.New(dir2).Join("after.dat").AsString()
+	MustWriteFile(t, src2, "unique-rename-body-12345")
+
+	let wBg = MustNewWatcher(t, WatchOptions{ pollIntervalMs: 15; debounceMs: 30 })
+	defer wBg.Close()
+	t.Assert(wBg.Add(dir2).IsOk())
+	let ch = t.AssertOk(wBg.Start())
+
+	t.Assert(fs.Rename(src2, dst2).IsOk())
+	let ev = match ch.RecvTimeoutMs(1500) {
+		.Ok(e) => e
+		.Empty => {
+			t.Fail("timed out waiting for debounced Rename event")
+			return
+		}
+		.Closed => {
+			t.Fail("channel closed before Rename event")
+			return
+		}
+	}
+	t.Equal(ev.kind, .Rename)
+	t.Equal(ev.path, path.Path.New(dst2).Clean().AsString())
+	t.Equal(ev.fromPath, path.Path.New(src2).Clean().AsString())
+}
+
+@Test
+fun TestWatcherCloseWakesBlockedReadersImmediately(t: ^testing.Test) {
+	let dir = UniqueTestDir(t, "wake-close")
+	let w = MustNewWatcher(t, WatchOptions{ pollIntervalMs: 5000; debounceMs: 0 })
+	t.Assert(w.Add(dir).IsOk())
+	let ch = t.AssertOk(w.Start())
+
+	// Spawn 2 readers performing blocking channel receives on ch.
+	let readers: List[Task[Bool]] = []
+	var r: I64 = 0
+	for r < 2 {
+		readers.Push(spawn {
+			let res = <-ch
+			res.IsNone()
+		})
+		r += 1
+	}
+
+	time.SleepMillis(20)
+	let t0 = time.NowNanos()
+	// Concurrent double Close() while readers are blocked.
+	let c1 = spawn {
+		w.Close()
+		true
+	}
+	let c2 = spawn {
+		w.Close()
+		true
+	}
+	t.Assert(c1.Join())
+	t.Assert(c2.Join())
+
+	var wokeCount: I64 = 0
+	for rk in readers {
+		if rk.Join() {
+			wokeCount += 1
+		}
+	}
+	let elapsedMs = (time.NowNanos() - t0) / 1000000
+	t.Equal(wokeCount, 2)
+	t.Assert(elapsedMs < 500, "blocked readers must wake immediately on Close(), got " + elapsedMs.ToString() + "ms")
+}
+
+@Test
+fun TestWatcherConcurrentAddRemoveWatchAndCloseRace(t: ^testing.Test) {
+	let base = UniqueTestDir(t, "addrem-race")
+	let d1 = path.Path.New(base).Join("d1").AsString()
+	let d2 = path.Path.New(base).Join("d2").AsString()
+	t.Assert(fs.EnsureDir(d1).IsOk())
+	t.Assert(fs.EnsureDir(d2).IsOk())
+	MustWriteFile(t, path.Path.New(d1).Join("seed1.txt").AsString(), "s1")
+	MustWriteFile(t, path.Path.New(d2).Join("seed2.txt").AsString(), "s2")
+
+	let w = MustNewWatcher(t, WatchOptions{ pollIntervalMs: 15; debounceMs: 20 })
+	t.Assert(w.Add(d1).IsOk())
+	let ch = t.AssertOk(w.Start())
+
+	// Drain event channel concurrently until Close() closes it.
+	let consumer = spawn {
+		var count: I64 = 0
+		for true {
+			match <-ch {
+				.Some(_) => {
+					count += 1
+				}
+				.None => break
+			}
+		}
+		count >= 0
+	}
+
+	let workers: List[Task[Bool]] = []
+	// Worker 0: repeatedly Add/Remove d2 while background loop and PollOnce run.
+	workers.Push(spawn {
+		var i: I64 = 0
+		for i < 20 {
+			_ = w.Add(d2)
+			_ = w.Remove(d2)
+			i += 1
+		}
+		true
+	})
+	// Worker 1: writes files in d1.
+	workers.Push(spawn {
+		var i: I64 = 0
+		for i < 20 {
+			let f = path.Path.New(d1).Join("f-" + (i % 4).ToString() + ".txt").AsString()
+			_ = fs.WriteText(f, "iter-" + i.ToString())
+			i += 1
+		}
+		true
+	})
+	// Worker 2: concurrent PollOnce calls.
+	workers.Push(spawn {
+		var i: I64 = 0
+		for i < 20 {
+			_ = w.PollOnce()
+			i += 1
+		}
+		true
+	})
+
+	for wk in workers {
+		t.Assert(wk.Join())
+	}
+	w.Close()
+	w.Close()
+	t.Assert(consumer.Join())
+}
