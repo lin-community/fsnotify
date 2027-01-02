@@ -13,7 +13,7 @@
 - **可插拔 `WatchBackend` DIP 抽象（`src/backend.lin`、`src/backend_polling.lin`）**：定义 `WatchBackend` trait，并提供默认轮询实现 `PollingBackend` 与组合管线 `FilteredEventPipeline`（`PollBackend`、`Ingest`、`FlushReady`、`FlushAll`）。
 - **Sans-IO 纯核心**：`DiffSnapshots`、`ValidatePathString`、`ValidateEntryName`、`IgnoreFilter`、`CoalesceEvent` 与 `Fnv1a64*` 不依赖文件系统、时钟或线程，可直接在 `wasm32` / `js` 等全部目标上编译。
 - **默认安全防护**：使用 `fs.Lstat`，默认 `followSymlinks: false` 拒绝符号链接根目录并跳过内部符号链接防环；拒绝空路径、NUL 字节、ASCII 控制字符与 `..` 路径穿越段；严格执行 `maxWatches`、`maxTrackedFiles`、`maxDepth`、`maxEventsQueue` 与 `maxHashFileBytes`。
-- **并发安全 `Watcher`**：内部采用堆箱 `^WatcherState` 与同级 `Channel[Bool](1)` 锁，文件扫描与哈希计算均在锁外执行；`Start()` 通过有界 `Channel[WatchEvent]` 推送事件，支持 `debounceMs` 合并与 `Close()` `<500ms` 干净停机。
+- **并发安全 `Watcher`**：内部采用堆箱 `^WatcherState` 与同级 `Channel[Unit](1)` 锁，文件扫描与哈希计算均在锁外执行；`Start()` 通过有界 `Channel[WatchEvent]` 推送事件，支持 `debounceMs` 合并与 `Close()` `<500ms` 干净停机。
 
 ## 环境要求
 
@@ -25,7 +25,7 @@
 
 ```toml
 [dependencies]
-"lin-community/fsnotify" = "0.1.4"
+"lin-community/fsnotify" = "^0.1.6"
 ```
 
 使用 `PollOnce` 进行确定性轮询：
@@ -111,14 +111,14 @@ pub fun WatchBackground(root: String) -> Unit ! fsnotify.WatchError {
 
 ## 性能基线（Performance Baselines）
 
-在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`）下实跑 `lin bench . --samples 5 --time 200ms`：
+在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0`）下实跑 `lin bench --opt speed --time 100ms --samples 3 .`：
 
-| 基准用例 | `0.1.3` 基线 | `0.1.4` 优化后 | 加速比 | B/op | allocs/op |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchDiffSnapshots10kNoChange` | `1.2 ms` | `680.2 us` | `1.76x` | `0 B` | `0` |
-| `BenchDiffSnapshots1k` | `144.9 us` | `83.5 us` | `1.74x` | `11.6 KB` | `8` |
-| `BenchPollSmallDir` | `122.2 us` (`63a`) | `97.2 us` | `1.26x` | `2.7 KB` | `37` |
-| `BenchIgnoreFilter1k` | `6.1 us` | `5.6 us` | `1.09x` | `0 B` | `0` |
+| 基准用例 | `0.1.6` 中位数 | B/op | allocs/op |
+| --- | ---: | ---: | ---: |
+| `BenchDiffSnapshots10kNoChange` | `786.8 us` | `0 B` | `0` |
+| `BenchDiffSnapshots1k` | `100.4 us` | `11.6 KB` | `8` |
+| `BenchPollSmallDir` | `127.6 us` | `3.1 KB` | `41` |
+| `BenchIgnoreFilter1k` | `7.2 us` | `0 B` | `0` |
 
 `DiffSnapshots` 在首遍遍历 `prev` 时统计已匹配键数，在 `matched == next.Len()` 时直接跳过第二遍新增扫描（并在找到全部新增项后提前退出）；`IgnoreFilter` 为小列表预计算长度与首字节位图预筛；`ScanRootInto` 跨文件复用单个流式哈希缓冲并按目录预拼路径前缀，大幅降低轮询分配。
 
@@ -126,10 +126,11 @@ pub fun WatchBackground(root: String) -> Unit ! fsnotify.WatchError {
 
 ```bash
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
+lin test --no-cache --opt speed .
 lin test --no-cache --race -v .
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 ## 许可证

@@ -13,7 +13,7 @@ Zero-dependency, pure-[Lin](https://github.com/linlang-dev/lin) cross-platform p
 - **Pluggable `WatchBackend` DIP layer (`src/backend.lin`, `src/backend_polling.lin`)**: `WatchBackend` trait with default `PollingBackend` and `FilteredEventPipeline` (`PollBackend`, `Ingest`, `FlushReady`, `FlushAll`).
 - **Sans-IO core**: `DiffSnapshots`, `ValidatePathString`, `ValidateEntryName`, `IgnoreFilter`, `CoalesceEvent`, and `Fnv1a64*` have zero filesystem, clock, or thread dependencies and compile cleanly on all targets (including `wasm32` and `js`).
 - **Defense in depth**: `fs.Lstat` blocks symlink roots by default (`followSymlinks: false`) and skips inner symlinks without following cycles; rejects empty paths, NUL bytes, ASCII control characters, and `..` traversal segments; strictly enforces `maxWatches`, `maxTrackedFiles`, `maxDepth`, `maxEventsQueue`, and `maxHashFileBytes`.
-- **Thread-safe `Watcher`**: boxed `^WatcherState` guarded by a sibling `Channel[Bool](1)` lock; filesystem IO runs outside the lock; `Start()` delivers events over a bounded `Channel[WatchEvent]` with optional `debounceMs` coalescing and `<500ms` shutdown on `Close()`.
+- **Thread-safe `Watcher`**: boxed `^WatcherState` guarded by a sibling `Channel[Unit](1)` lock; filesystem IO runs outside the lock; `Start()` delivers events over a bounded `Channel[WatchEvent]` with optional `debounceMs` coalescing and `<500ms` shutdown on `Close()`.
 
 ## Requirements
 
@@ -25,7 +25,7 @@ Add to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/fsnotify" = "0.1.4"
+"lin-community/fsnotify" = "^0.1.6"
 ```
 
 Deterministic polling with `PollOnce`:
@@ -111,14 +111,14 @@ pub fun WatchBackground(root: String) -> Unit ! fsnotify.WatchError {
 
 ## Performance Baselines
 
-Measured with `lin bench . --samples 5 --time 200ms` on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`):
+Measured with `lin bench --opt speed --time 100ms --samples 3 .` on Apple Silicon (`aarch64-macos`, `Lin 0.22.0`):
 
-| Benchmark | `0.1.3` Baseline | `0.1.4` Optimized | Speedup | B/op | allocs/op |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchDiffSnapshots10kNoChange` | `1.2 ms` | `680.2 us` | `1.76x` | `0 B` | `0` |
-| `BenchDiffSnapshots1k` | `144.9 us` | `83.5 us` | `1.74x` | `11.6 KB` | `8` |
-| `BenchPollSmallDir` | `122.2 us` (`63a`) | `97.2 us` | `1.26x` | `2.7 KB` | `37` |
-| `BenchIgnoreFilter1k` | `6.1 us` | `5.6 us` | `1.09x` | `0 B` | `0` |
+| Benchmark | `0.1.6` Median | B/op | allocs/op |
+| --- | ---: | ---: | ---: |
+| `BenchDiffSnapshots10kNoChange` | `786.8 us` | `0 B` | `0` |
+| `BenchDiffSnapshots1k` | `100.4 us` | `11.6 KB` | `8` |
+| `BenchPollSmallDir` | `127.6 us` | `3.1 KB` | `41` |
+| `BenchIgnoreFilter1k` | `7.2 us` | `0 B` | `0` |
 
 `DiffSnapshots` tracks matched keys in `prev` to skip the second-pass creation scan whenever `matched == next.Len()` (with early exit once all `next.Len() - matched` creates are found), `IgnoreFilter` pre-filters tiny ignore lists with length + first-byte bitmasks, and `ScanRootInto` reuses a single streaming hash buffer and per-directory prefix across entries.
 
@@ -126,10 +126,11 @@ Measured with `lin bench . --samples 5 --time 200ms` on Apple Silicon (`aarch64-
 
 ```bash
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
+lin test --no-cache --opt speed .
 lin test --no-cache --race -v .
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 ## License

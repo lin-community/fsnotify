@@ -1,6 +1,6 @@
 [package]
 name = "fsnotify"
-version = "0.1.5"
+version = "0.1.6"
 lin = ">=0.22.0"
 entry = "src"
 description = "Zero-dependency pure-Lin cross-platform polling file watcher with FNV-1a 64-bit content hashing, symlink protection, and Sans-IO snapshot diffing."

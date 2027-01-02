@@ -18,24 +18,24 @@ struct WatcherState {
 	snapshot: Map[String, FileSnapshot]
 	closed: Bool
 	started: Bool
-	stopCh: Channel[Bool]
-	doneCh: Channel[Bool]
+	stopCh: Channel[Unit]
+	doneCh: Channel[Unit]
 	hasRunner: Bool
 	eventCh: ?Channel[WatchEvent]
 }
 
-/// Thread-safe polling filesystem watcher backed by a boxed state and sibling `Channel[Bool](1)` lock.
+/// Thread-safe polling filesystem watcher backed by a boxed state and sibling `Channel[Unit](1)` lock.
 pub struct Watcher {
 	state: ^WatcherState
-	lock: Channel[Bool]
+	lock: Channel[Unit]
 }
 
-fun AcquireLock(lock: Channel[Bool]) {
+fun AcquireLock(lock: Channel[Unit]) {
 	_ = <-lock
 }
 
-fun ReleaseLock(lock: Channel[Bool]) {
-	_ = lock.TrySend(true)
+fun ReleaseLock(lock: Channel[Unit]) {
+	_ = lock.TrySend(.())
 }
 
 fun CloneStrings(src: List[String]) -> List[String] {
@@ -141,8 +141,8 @@ fun MergePendingEvent(pending: Map[String, PendingEvent], ev: WatchEvent, nowNan
 fun RunBackgroundLoop(
 	w: Watcher,
 	ch: Channel[WatchEvent],
-	stopCh: Channel[Bool],
-	doneCh: Channel[Bool],
+	stopCh: Channel[Unit],
+	doneCh: Channel[Unit],
 	pollIntervalMs: I64,
 	debounceMs: I64,
 ) {
@@ -205,8 +205,8 @@ def Watcher {
 		try ValidateOptions(opts)
 		let ownedOpts = CloneOptions(opts)
 		let filter = IgnoreFilter.New(ownedOpts.ignoreNames)
-		let sem = Channel[Bool].New(1)
-		_ = sem.TrySend(true)
+		let sem = Channel[Unit].New(1)
+		_ = sem.TrySend(.())
 		let st = box WatcherState{
 			opts: ownedOpts
 			ignoreFilter: filter
@@ -215,8 +215,8 @@ def Watcher {
 			snapshot: Map[String, FileSnapshot].New()
 			closed: false
 			started: false
-			stopCh: Channel[Bool].New(1)
-			doneCh: Channel[Bool].New(1)
+			stopCh: Channel[Unit].New(1)
+			doneCh: Channel[Unit].New(1)
 			hasRunner: false
 			eventCh: .None
 		}

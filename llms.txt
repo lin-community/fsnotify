@@ -1,4 +1,4 @@
-# Lin Programming Language — LLM Reference (lin 0.21.0)
+# Lin Programming Language — LLM Reference (lin 0.22.0)
 
 > Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
 
@@ -13,8 +13,23 @@
 - **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
 - **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
-## Module `src` [Requires: `HAS_FS`]
-Pure Sans-IO core for `fsnotify`: path validation, ignore filtering, FNV-1a hashing,
+## Module `fsnotify` [Requires: `HAS_FS`]
+Dependency-inversion `WatchBackend` trait and pure Sans-IO `FilteredEventPipeline`.
+- `pub trait WatchBackend { fun Name(self) -> String fun AddWatch(var self, path: String, recursive: Bool) -> Result[Unit,WatchError] fun RemoveWatch(var self, path: String) -> Bool fun PollEvents(var self) -> Result[List[WatchEvent],WatchError] fun Close(var self) }` — Pluggable filesystem notification backend seam (DIP trait).
+- `pub struct FilteredEventPipeline { pub filter: WatchFilter pub debouncer: EventDebouncer }` — Cohesive Sans-IO pipeline combining `WatchFilter` + `EventDebouncer` + rename correlation.
+- `pub fun FilteredEventPipeline.New(filter: WatchFilter, windowMs: I64) -> FilteredEventPipeline`
+- `pub fun FilteredEventPipeline.Ingest(var self, rawEvents: List[WatchEvent], nowNanos: I64) -> List[WatchEvent]` — Filters raw events, feeds retained entries into the debouncer at `nowNanos`,
+- `pub fun FilteredEventPipeline.FlushReady(var self, nowNanos: I64) -> List[WatchEvent]` — Flushes matured debounced events as of `nowNanos`.
+- `pub fun FilteredEventPipeline.FlushAll(var self) -> List[WatchEvent]` — Flushes all pending debounced events immediately.
+- `pub fun FilteredEventPipeline.PollBackend[B](var self, var backend: B, nowNanos: I64) -> Result[List[WatchEvent],WatchError]` — Polls any `WatchBackend` implementation and runs its events through the pipeline.
+- `pub struct PollingBackend { /* private fields */ }` — Adapts the built-in pure-Lin polling `Watcher` to the `WatchBackend` DIP trait.
+- `pub fun PollingBackend.New(opts: WatchOptions) -> Result[PollingBackend,WatchError]`
+- `pub fun PollingBackend.Inner(self) -> Watcher`
+- `pub fun PollingBackend.Name(self) -> String`
+- `pub fun PollingBackend.AddWatch(var self, path: String, recursive: Bool) -> Result[Unit,WatchError]`
+- `pub fun PollingBackend.RemoveWatch(var self, path: String) -> Bool`
+- `pub fun PollingBackend.PollEvents(var self) -> Result[List[WatchEvent],WatchError]`
+- `pub fun PollingBackend.Close(var self)`
 - `pub const FNV1A_64_OFFSET: U64` — FNV-1a 64-bit offset basis (`0xcbf29ce484222325`).
 - `pub const FNV1A_64_PRIME: U64` — FNV-1a 64-bit prime (`0x100000001b3`).
 - `pub fun Fnv1a64Init() -> U64` — Returns the initial FNV-1a 64-bit hash state.
@@ -30,6 +45,19 @@ Pure Sans-IO core for `fsnotify`: path validation, ignore filtering, FNV-1a hash
 - `pub fun ShouldIgnoreName(name: String, ignoreNames: List[String]) -> Bool` — Returns `true` if `name` matches any entry in `ignoreNames`.
 - `pub fun CoalesceEvent(prev: EventKind, next: EventKind) -> Option[EventKind]` — Coalesces two consecutive events for the same path inside a debounce window.
 - `pub fun DiffSnapshots(prev: Map[String,FileSnapshot], next: Map[String,FileSnapshot]) -> List[WatchEvent]` — Computes the deterministic difference between two point-in-time filesystem snapshots.
+- `pub struct RenamedPair { pub fromPath: String pub toPath: String pub isDir: Bool pub size: I64 pub contentHash: U64 }` — Paired rename metadata discovered by matching same-tick `Remove` and `Create` events.
+- `pub fun CorrelateRenamesDetailed(events: List[WatchEvent]) -> AnonPos(List[WatchEvent],List[RenamedPair])` — Correlates same-tick `Remove` + `Create` file events sharing non-zero `size` and `contentHash`
+- `pub fun CorrelateRenames(events: List[WatchEvent]) -> List[WatchEvent]` — Correlates matching `Remove` + `Create` pairs into `EventKind.Rename` events.
+- `pub struct EventDebouncer { /* private fields */ }` — Deterministic Sans-IO event debouncer & coalescer.
+- `pub fun EventDebouncer.New(windowMs: I64) -> EventDebouncer` — Creates a debouncer with a millisecond window and default 8192 pending-entry cap.
+- `pub fun EventDebouncer.WithConfig(windowNanos: I64, maxPending: I64, correlateRenames: Bool) -> EventDebouncer` — Creates a debouncer configured with exact nanoseconds, pending cap, and rename correlation toggle.
+- `pub fun EventDebouncer.PendingCount(self) -> I64`
+- `pub fun EventDebouncer.Clear(var self)`
+- `pub fun EventDebouncer.NextDeadlineNanos(self) -> Option[I64]` — Returns the earliest timestamp (`lastSeenNanos + windowNanos`) when a pending event matures.
+- `pub fun EventDebouncer.Push(var self, ev: WatchEvent, nowNanos: I64) -> Bool` — Ingests one event at `nowNanos`, coalescing consecutive transitions for the same path.
+- `pub fun EventDebouncer.PushBatch(var self, events: List[WatchEvent], nowNanos: I64)` — Ingests a batch of events sharing timestamp `nowNanos`.
+- `pub fun EventDebouncer.FlushReady(var self, nowNanos: I64) -> List[WatchEvent]` — Flushes all pending events whose debounce window has elapsed by `nowNanos`,
+- `pub fun EventDebouncer.FlushAll(var self) -> List[WatchEvent]` — Flushes every pending event immediately regardless of `windowNanos`.
 - `pub enum WatchErrorKind { InvalidPath NotFound SymlinkBlocked LimitExceeded Closed Io }` — Categorizes failures returned by path validation, scanning, and `Watcher` operations.
 - `pub fun WatchErrorKind.Eq(self, other: WatchErrorKind) -> Bool` — Returns `true` if both error kinds are identical.
 - `pub fun WatchErrorKind.ToString(self) -> String` — Returns the stable variant name for diagnostics.
@@ -37,13 +65,22 @@ Pure Sans-IO core for `fsnotify`: path validation, ignore filtering, FNV-1a hash
 - `pub fun WatchError.New(kind: WatchErrorKind, message: String) -> WatchError` — Constructs a new `WatchError` with the given kind and message.
 - `pub fun WatchError.Eq(self, other: WatchError) -> Bool` — Returns `true` if both errors have the same kind and message.
 - `pub fun WatchError.ToString(self) -> String` — Formats the error as `"<Kind>: <message>"`.
+- `pub fun GlobMatch(pattern: String, text: String) -> Bool` — Matches `text` against a POSIX-style glob `pattern` in O(N*M) worst-case time
+- `pub struct WatchFilter { /* private fields */ }` — Ordered `.gitignore`-compatible glob rule filter.
+- `pub fun WatchFilter.New() -> WatchFilter`
+- `pub fun WatchFilter.FromPatterns(patterns: List[String]) -> WatchFilter` — Builds a `WatchFilter` from a list of glob / `.gitignore` pattern lines.
+- `pub fun WatchFilter.FromGitignore(content: String) -> WatchFilter` — Parses a multi-line `.gitignore`-style text document into a `WatchFilter`.
+- `pub fun WatchFilter.RuleCount(self) -> I64`
+- `pub fun WatchFilter.AddRule(var self, rawPattern: String)` — Appends one `.gitignore`-style pattern rule (ignores empty lines and `#` comments).
+- `pub fun WatchFilter.IsIgnored(self, relPath: String, isDir: Bool) -> Bool` — Evaluates all rules in order against a normalized repository-relative path.
+- `pub fun WatchFilter.FilterEvents(self, events: List[WatchEvent]) -> List[WatchEvent]` — Drops all ignored events from `events`, returning retained events in order.
 - `pub fun HashFileFnv1a64(filePath: String, maxHashFileBytes: I64, knownSize: I64) -> Result[U64,WatchError]` — Streams `filePath` and computes its FNV-1a 64-bit hash.
 - `pub fun ScanRootInto(root: String, opts: WatchOptions, ignoreFilter: IgnoreFilter, out: Map[String,FileSnapshot], allowMissingRoot: Bool) -> Result[Unit,WatchError]` — Scans a single root path into `out`.
 - `pub fun ScanRoots(roots: List[String], opts: WatchOptions, ignoreFilter: IgnoreFilter) -> Result[Map[String,FileSnapshot],WatchError]` — Scans all `roots` into a fresh snapshot map using the given options and ignore filter.
 - `pub enum EventKind { Create Modify Remove Rename }` — Filesystem change event classification.
 - `pub fun EventKind.Eq(self, other: EventKind) -> Bool` — Returns `true` if both event kinds are identical.
 - `pub fun EventKind.ToString(self) -> String` — Returns the stable variant name for diagnostics.
-- `pub struct WatchEvent { pub path: String pub kind: EventKind pub isDir: Bool pub size: I64 pub contentHash: U64 }` — A single filesystem observation emitted by `DiffSnapshots`, `PollOnce`, or `Start`.
+- `pub struct WatchEvent { pub path: String pub kind: EventKind pub isDir: Bool pub size: I64 pub contentHash: U64 pub fromPath: String }` — A single filesystem observation emitted by `DiffSnapshots`, `PollOnce`, or `Start`.
 - `pub fun WatchEvent.Eq(self, other: WatchEvent) -> Bool` — Returns `true` if all event fields are equal.
 - `pub fun WatchEvent.ToString(self) -> String` — Formats the event for logging and debugging.
 - `pub struct WatchLimits { pub maxWatches: I64 pub maxTrackedFiles: I64 pub maxDepth: I64 pub maxEventsQueue: I64 pub maxHashFileBytes: I64 }` — Pre-allocation and traversal safety budgets enforced by `Watcher`.
@@ -54,7 +91,7 @@ Pure Sans-IO core for `fsnotify`: path validation, ignore filtering, FNV-1a hash
 - `pub fun FileSnapshot.Eq(self, other: FileSnapshot) -> Bool` — Returns `true` if all snapshot fields match.
 - `pub fun ValidateLimits(limits: WatchLimits) -> Result[Unit,WatchError]` — Validates that all `WatchLimits` fields are within safe, non-negative bounds.
 - `pub fun ValidateOptions(opts: WatchOptions) -> Result[Unit,WatchError]` — Validates `WatchOptions` before constructing a `Watcher`.
-- `pub struct Watcher { /* private fields */ }` — Thread-safe polling filesystem watcher backed by a boxed state and sibling `Channel[Bool](1)` lock.
+- `pub struct Watcher { /* private fields */ }` — Thread-safe polling filesystem watcher backed by a boxed state and sibling `Channel[Unit](1)` lock.
 - `pub fun Watcher.New(opts: WatchOptions) -> Result[Watcher,WatchError]` — Constructs a new `Watcher` with validated `opts`.
 - `pub fun Watcher.Add(self, root: String) -> Result[Unit,WatchError]` — Registers `root` for watching and captures its initial baseline snapshot.
 - `pub fun Watcher.Remove(self, root: String) -> Bool` — Stops watching `root` and removes its tracked snapshot entries.
